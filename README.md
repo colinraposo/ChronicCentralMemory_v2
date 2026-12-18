@@ -27,7 +27,7 @@ Chronic antigen exposure drives T cell exhaustion, resulting in permanent impair
 
 ### Processed data (Zenodo)
 
-Seurat objects, the ArchR project, bulk TCR-seq and clonal barcode count tables, and the TCR avidity screen are available at [10.5281/zenodo.25396170](https://doi.org/10.5281/zenodo.25396170). The Zenodo record describes each of its 17 datasets, which are numbered `01` to `17` in its file names.
+Seurat objects, the ArchR project, bulk TCR-seq and clonal barcode count tables, and the TCR avidity screen are available at [10.5281/zenodo.25396170](https://doi.org/10.5281/zenodo.25396170).
 
 ### Publicly available data used in this study
 
