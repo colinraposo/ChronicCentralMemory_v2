@@ -1,0 +1,266 @@
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse) 
+    library(Seurat)
+    library(RColorBrewer)
+    library(viridis)
+    library(cowplot)
+    library(data.table)
+    library(ggpubr)
+    library(ComplexHeatmap)
+    library(ggrepel)
+  })
+
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR187 - cTCM rechallenge clone tracing (5 Jan 2026)"
+outs <- paste0(path, "/01_scAnalysis/outs")
+```
+
+# helper functions
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+
+# pre-processing
+```{r}
+so.list <- read_rds(paste0(path, "/01_scAnalysis/seuratobjects/CR187_DemuxedObjectList1.rds"))
+
+so.list <- lapply(so.list, function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, selection.method = "vst", nfeatures = 2000)
+  return(x)
+})
+```
+
+# integration workflow
+```{r}
+# doing integration via RPCA - best for datasets with large sets of cells that don't overlap
+
+## find overlapping features
+### remove TCR genes 
+features <- SelectIntegrationFeatures(object.list = so.list) %>% 
+  remove_genes(species = "mouse" , tcr=T, ig=F, cell_cycle=F, mito=F, histone=F, ribosome=F)
+
+## PCA run on integration features, not all features
+so.list <- lapply(so.list, FUN = function(x) {
+    x <- ScaleData(x, features = features, verbose = F)
+    x <- RunPCA(x, features = features, verbose = F)
+})
+
+## ID anchors
+anchors <- FindIntegrationAnchors(object.list = so.list, anchor.features = features, reduction = "rpca")
+
+## created integrated data set
+so <- IntegrateData(anchorset = anchors)
+
+## specify that we will perform downstream analysis on the corrected data note that the
+### original unmodified data still resides in the 'RNA' assay
+DefaultAssay(so) <- "integrated"
+
+head(so)
+
+# add in group column based on multiseq - for now ignore the different hosts
+so@meta.data$Group <- so$orig.ident
+so@meta.data$Group[so$final_assign == "NoXfer"] <- "Endogenous"
+
+# add cell cycle scoring
+DefaultAssay(so) <- "RNA"
+s.genes   <- cc.genes.updated.2019$s.genes   |> str_to_title()   
+g2m.genes <- cc.genes.updated.2019$g2m.genes |> str_to_title()
+so <- CellCycleScoring(so, s.features = s.genes, g2m.features = g2m.genes)
+DefaultAssay(so) <- "integrated"
+```
+
+# clustering 
+```{r}
+#  =============== data processing =============== 
+vf.clean <- remove_genes(VariableFeatures(so), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so <- ScaleData(so)
+so <- RunPCA(so, features = vf.clean)
+
+#  =============== clustering and dim reduction =============== 
+so <- RunUMAP(so, reduction = "pca", dims = 1:12, verbose = FALSE)
+so <- FindNeighbors(so, reduction = "pca", dims = 1:12, verbose = FALSE)
+so <- FindClusters(so, resolution = 0.3, verbose = FALSE)
+
+#  =============== visualize clustering and dim reduction =============== 
+DefaultAssay(so) <- "RNA"
+
+DimPlot(so, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+DimPlot(so, label = F, split.by = "orig.ident") & NoAxes()
+
+FeaturePlot(so, features = c("Klrg1", "Cx3cr1", "Zeb2", "Pdcd1", "Tox" , "Tcf7", "Sell", "Cxcr3", "Il7r", "Mki67", "Slamf6", "Cd44"), ncol = 4, order = F) & 
+  NoLegend() & NoAxes()
+
+VlnPlot(so, features = c("nFeature_RNA", "percent.mt"),ncol = 2, pt.size = 0.1)  
+DimPlot(so, group.by = "Phase")
+
+#  =============== degs =============== 
+DimPlot(so, label = F, split.by = "orig.ident") & NoAxes()
+
+#  =============== name clusters in seurat object =============== 
+### combine the Prolif and Naive clusters
+so@meta.data$cell_cluster <- NA
+so@meta.data$cell_cluster[so$seurat_clusters == "0"] <- "Teff_1"
+so@meta.data$cell_cluster[so$seurat_clusters == "1"] <- "Teff_2"
+so@meta.data$cell_cluster[so$seurat_clusters == "2"] <- "Tex"
+so@meta.data$cell_cluster[so$seurat_clusters == "3"] <- "Tn/Tcm"
+so@meta.data$cell_cluster[so$seurat_clusters == "4"] <- "Prolif"
+so@meta.data$cell_cluster[so$seurat_clusters == "5"] <- "ISG"
+so@meta.data$cell_cluster[so$seurat_clusters == "6"] <- "Tn/Tcm"
+so@meta.data$cell_cluster[so$seurat_clusters == "7"] <- "Prolif"
+
+
+so$cell_cluster <- factor(so$cell_cluster, levels = c("Teff_1", "Teff_2", "Tex", "Prolif", "ISG", "Tn/Tcm"))
+
+Idents(so) <- "cell_cluster"
+
+DimPlot(so)
+DimPlot(so, split.by = "Group")
+
+FeaturePlot(so, features = c("Klrg1", "Cx3cr1", "Zeb2", "Pdcd1", "Tox" , "Tcf7", "Sell", "Cxcr3", "Il7r", "Mki67", "Slamf6", "Cd44"), ncol = 4, order = F) & 
+  NoLegend() & NoAxes()
+
+#  =============== find DEGs again with clusters combined =============== 
+
+```
+# map proliferating cells onto other cell clusters
+```{r}
+# ── 1. Split reference vs query ───────────────────────────────────────────────
+ref <- subset(so, cell_cluster != "Prolif")
+qry <- subset(so, cell_cluster == "Prolif")
+
+# ── 2. Re-process reference ───────────────────────────────────────────────────
+ref <- NormalizeData(ref)
+ref <- FindVariableFeatures(ref, nfeatures = 2000)
+ref <- ScaleData(ref, features = remove_genes(VariableFeatures(ref), species = "mouse" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T))
+ref <- RunPCA(ref, npcs = 30)
+
+# ── 3. Re-process query with cell cycle regression ────────────────────────────
+qry <- NormalizeData(qry)
+qry <- FindVariableFeatures(qry, nfeatures = 2000)
+qry <- ScaleData(qry, features = remove_genes(VariableFeatures(qry), species = "mouse" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T))
+qry <- RunPCA(qry, npcs = 30)
+
+# ── 4. Label transfer ─────────────────────────────────────────────────────────
+anchors <- FindTransferAnchors(
+  reference   = ref,
+  query       = qry,
+  dims        = 1:30,
+  reference.reduction = "pca"
+)
+
+predictions <- TransferData(
+  anchorset   = anchors,
+  refdata     = ref$cell_cluster,
+  dims        = 1:30
+)
+
+# ── 5. Store predicted labels ─────────────────────────────────────────────────
+qry <- AddMetaData(qry, metadata = predictions)
+# predictions$predicted.id  = best-guess cluster label
+# predictions$prediction.score.* = per-class confidence scores
+
+# ── 6. Add predicted labels back to the full Seurat object ───────────────────
+
+so$cell_cluster_proj <- so$cell_cluster # initialise with existing labels
+so$cell_cluster_proj[colnames(qry)] <- qry$predicted.id
+
+# Confidence score of the winning call
+so$prolif_prediction_score <- NA_real_
+so$prolif_prediction_score[colnames(qry)] <- qry$prediction.score.max
+
+# ── 7. Visualize results ────────────────────────────────────────────────────
+qry@meta.data %>%
+  dplyr::count(predicted.id, sort = TRUE) %>%
+  dplyr::mutate(pct = round(100 * n / sum(n), 1))
+
+DimPlot(qry, group.by = "predicted.id", reduction = "umap")
+
+DimPlot(so, group.by = "cell_cluster_proj")
+
+```
+# Add module scores for Exhaustion and Effector from West et al.
+```{r}
+library(jsonlite)
+DefaultAssay(so) <- "RNA"
+
+gs_dir <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Resources/gene sets/west_etal_TexAndTeff"
+
+# Read and convert to mouse symbols
+hu2mm <- function(genes) {
+  genes <- genes[!grepl("^ENSG|^LINC|orf[0-9]|^HLA-|^VCF1$|^NHERF1$|^FIRRE$|^MIX23$", genes)]
+  str_to_title(genes)
+}
+
+read_msigdb_json <- function(path) {
+  raw <- paste(readLines(path, warn = FALSE), collapse = "")
+  fromJSON(raw)[[1]]$geneSymbols
+}
+
+up_genes <- hu2mm(read_msigdb_json(file.path(gs_dir, "GSE30962_ACUTE_VS_CHRONIC_LCMV_PRIMARY_INF_CD8_TCELL_UP.v2026.1.Hs.json")))  # effector-enriched
+dn_genes <- hu2mm(read_msigdb_json(file.path(gs_dir, "GSE30962_ACUTE_VS_CHRONIC_LCMV_PRIMARY_INF_CD8_TCELL_DN.v2026.1.Hs.json")))  # exhaustion-enriched
+
+up_genes <- up_genes[up_genes%in%rownames(so)]
+dn_genes <- dn_genes[dn_genes%in%rownames(so)]
+
+up_genes
+dn_genes
+
+# Add module scores (features must be a list)
+so <- AddModuleScore(so, features = list(up_genes), name = "West_AcuteUp", ctrl = 50)  
+so <- AddModuleScore(so, features = list(dn_genes), name = "West_ChronicUp" , ctrl = 50)
+
+FeaturePlot(so, features = c("West_AcuteUp1", "West_ChronicUp1")) & NoLegend() & NoAxes()
+```
+# mutate metadata & export seurat object
+```{r}
+head(so)
+
+# modify metadata relevant to Seurat clustering
+so@meta.data <- so@meta.data %>% rename(cell_cluster_prolif_projected = cell_cluster_proj,
+                        West_Eff_Module = West_AcuteUp1, 
+                        West_Exh_Module = West_ChronicUp1
+                        )
+
+# convert TCRb from 10X to be compatible with iRep bTCR-seq
+so@meta.data <- so@meta.data %>%
+  mutate(Tcrb_iRep = substr(TRB_nt, 4, nchar(TRB_nt) - 3)) %>% 
+  mutate(Tcrb_Group = ifelse(!is.na(Tcrb_iRep),
+           paste(Group, Tcrb_iRep, sep = "_"), NA)) %>%
+  rownames_to_column("cell_bar") %>%
+  group_by(Tcrb_Group) %>% mutate(CloneSize_Day7 = ifelse(!is.na(Tcrb_iRep), n(), NA)) %>% ungroup() %>% 
+  column_to_rownames("cell_bar")
+
+so@meta.data
+
+
+
+saveRDS(so, file.path(path, "01_scAnalysis/seuratobjects/CR187_04_ClusteredSeuratObj.rds"))
+saveRDS(vf.clean, file.path(path, "01_scAnalysis/seuratobjects/CR187_04_CleanedVariableFeatures.rds"))
+
+```
+

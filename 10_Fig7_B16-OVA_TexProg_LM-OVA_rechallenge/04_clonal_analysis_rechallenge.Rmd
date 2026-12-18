@@ -1,0 +1,550 @@
+# packages
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse)
+    library(Seurat)
+    library(RColorBrewer)
+    library(cowplot)
+    library(ggpubr)
+    library(ComplexHeatmap)
+    library(ggrepel)
+    library(ggh4x)
+  })
+```
+
+# import data and set paths
+```{r}
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR235 - B16.OVA clone tracing #5"
+outs <- paste0(path, "/scRNA_analysis/outs")
+btcr.dir <- file.path(path, "bTCR_data/2610-iR-0031K40P-CR235_Q171711_r_YPL6_umi-68790be65a")
+
+so <- readRDS(file.path(path, "scRNA_analysis/seuratobjects/02_IntegratedClustered.rds"))
+so$cell_cluster <- factor(so$cell_cluster, levels = c("Teff_1", "Teff_2", "Teff_3", "Tem", "Tcm", "ISG", "Prolif"))
+Idents(so) <- so$cell_cluster
+DimPlot(so)
+
+
+vf.clean <- readRDS(file.path(path, "scRNA_analysis/seuratobjects/02_variablefeatures.rds"))
+bTCR_filtered <- readRDS(file.path(path, "bTCR_data", "bTCR_data_processed.rds")) 
+
+```
+
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+
+# ~~~~~~~~~~~~~~~~~ A E S T H E T I C S ~~~~~~~~~~~~~~~~~
+```{r}
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        strip.background = element_rect(fill = NA),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), strip.background = element_rect(fill = NA), 
+                                      strip.text = element_text(hjust = 0.5, face = "plain", size = 14))
+
+plot.theme.box <- theme_bw() + 
+  theme(plot.title = element_text(hjust =  0.5 , size = 14, color = "black"),
+        plot.subtitle = element_text(hjust = 0.5 , size = 10, color = "black"), 
+        axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(size = 12),
+        axis.ticks = element_line(color = "black", linewidth = 0.7), 
+        strip.background = element_blank(), strip.text = element_text(hjust = 0, size = 11),
+        panel.border = element_rect(colour = "black", linewidth = 0.7), 
+        panel.grid = element_blank()
+        )
+
+clone.pal <- c("Tex-Prog Bias" = "#a94e9a", "Divergent" = "#e6af7c")
+sort.pal <- c('TD_C235' = "#b22e25", 'Prog_C235' = "#a94e9a", 'PD1neg_C235' = "grey")
+cluster.pal = c("Teff_1" = "#9B3440", 
+                "Teff_2" = "#E76255", 
+                "Teff_3" = "#FAD06E", 
+                "Tem" = "#3f9b9e", 
+                "Tcm" = "#08415d", 
+                "ISG" = "#a0a1d1", 
+                "Prolif" = "#e6af7c")
+
+```
+
+# DEGs per cluster
+```{r}
+# == find degs ==========================
+degs <- FindAllMarkers(so, only.pos = T, assay = "RNA", features = vf.clean)
+write.csv(degs, file = file.path(outs, "DEGs_percluster.csv"))
+degs %>% group_by(cluster) %>% slice_max(n=10, order_by = avg_log2FC) 
+
+
+# plot DEGs
+DotPlot(so, features = c("Zeb2", "Klrg1", "Cx3cr1", "Gzma", 
+                         "Cxcr3", "Cd27","Il7r",  "Tcf7", "Sell", 
+                         "Mki67", "Pclaf",
+                         "Ifit1", "Isg15"
+                         ), cluster.idents = T) &
+  scale_color_distiller(palette = "RdBu", direction = -1) & 
+  plot.theme.box & 
+  rotate_x_text(90) & 
+  force_panelsizes(rows = unit(2, "in"), cols = unit(4, "in"))& 
+  labs(x = element_blank(), y = element_blank()) 
+
+ggsave(path = outs, filename = "09_DEG_perclust.pdf")
+
+```
+
+# calculate d8 clone size
+```{r}
+clone_sizes <- so@meta.data %>%
+  filter(!is.na(Tcrb_Group)) %>%
+  count(Tcrb_Group, name = "CloneSize_Day8")
+
+# Map back onto every cell (cells outside the filter get NA)
+so$CloneSize_Day8 <- clone_sizes$CloneSize_Day8[
+  match(so$Tcrb_Group, clone_sizes$Tcrb_Group)
+]
+
+```
+
+# create vectors of shared clones and cluster shared clones
+```{r}
+# == filter only d8 expanded clones ==========================
+shared.clones <- intersect(bTCR_filtered$Tcrb_Group, so$Tcrb_Group)
+shared.clones.exp.d8 <- intersect(bTCR_filtered$Tcrb_Group, so$Tcrb_Group[so$CloneSize_Day8>3])
+
+length(shared.clones)
+length(shared.clones.exp.d8)
+shared.clones
+
+# == find clone proportions ==========================
+clone.df.pre <- bTCR_filtered %>% filter(Tcrb_Group %in% shared.clones.exp.d8, Group == "TexProg") %>% ungroup() %>%
+  select(Tcrb_Group, Sample, ClonePopCount) %>% 
+  group_by(Tcrb_Group, Sample) %>% summarise(ClonePopCount = sum(ClonePopCount)) %>% 
+  ungroup() %>% group_by(Tcrb_Group) %>% mutate(CloneSize = sum(ClonePopCount), ClonePopCount = ClonePopCount / sum(ClonePopCount)) %>%
+  pivot_wider(names_from = Sample, values_from = ClonePopCount) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0))) %>% 
+  filter(Prog_C235>0)
+
+ 
+# == cluster clones ==========================
+set.seed(22)
+clusters <- kmeans(clone.df.pre %>% select(-c(Tcrb_Group, CloneSize)), centers = 2, nstart = 25)
+clone.df.pre$Clone_Behavior <- clusters$cluster
+
+clone.df.pre$Clone_Behavior[clone.df.pre$Clone_Behavior == "2"] <- "Tex-Prog Bias"
+clone.df.pre$Clone_Behavior[clone.df.pre$Clone_Behavior == "1"] <- "Divergent"
+
+
+hm.pre <- clone.df.pre %>% select(-c(Tcrb_Group, CloneSize, Clone_Behavior)) %>% 
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col= brewer.pal(9, "Purples"), 
+          row_split = clone.df.pre$Clone_Behavior,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0, 
+          top_annotation = columnAnnotation(` ` = colnames(.), col = list(` ` = sort.pal), show_legend = F),
+          width = unit(3, "cm"), height = unit(4.5, "cm"), column_dend_height = unit(0.2, "cm"), 
+          column_title = paste("n =", length(clone.df.pre$Tcrb_Group), "Tex-Prog Clones \n >3 Cells in Rechallenge"))
+
+hm.pre
+
+# add clone data to the dataset ===============
+so@meta.data$CloneBehavior <- NA
+
+meta.df <- inner_join(x = clone.df.pre %>% select(Tcrb_Group, CloneSize, Clone_Behavior), 
+      y = so@meta.data %>% rownames_to_column("cell_bar"),
+      by = 'Tcrb_Group') 
+
+clone.behaviors <- meta.df$Clone_Behavior
+names(clone.behaviors) <- meta.df$cell_bar
+clone.behaviors
+
+so <- AddMetaData(so, metadata = clone.behaviors, col.name = "CloneBehavior")
+
+```
+
+# summarize clone frequency per clone behavior
+```{r}
+# == groups: clone behaviors (TexProg) + acute Tcm as control ==========================
+freq.lvls <- c("Tex-Prog Bias", "Divergent", "Acute Tcm")
+freq.pal  <- c(clone.pal, "Acute Tcm" = "#08415d")
+
+so$FreqGroup <- NA
+so$FreqGroup[so$CloneBehavior %in% c("Tex-Prog Bias", "Divergent")] <- so$CloneBehavior[so$CloneBehavior %in% c("Tex-Prog Bias", "Divergent")]
+so$FreqGroup[so$Group == "Tcm"] <- "Acute Tcm"
+
+freq.cells.df <- so@meta.data %>%
+  rownames_to_column("cell_bar") %>%
+  filter(!is.na(FreqGroup)) %>%
+  mutate(FreqGroup = factor(FreqGroup, levels = freq.lvls))
+
+# == bar plot: cluster distribution of ALL cells per group (no clone-size / TCR filter) ==========================
+freq.cells.df %>%
+  count(FreqGroup, cell_cluster) %>%
+  group_by(FreqGroup) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(x = FreqGroup, y = pct, fill = cell_cluster)) +
+  geom_col() +
+  scale_fill_manual(values = cluster.pal) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.01))) +
+  plot.theme + rotate_x_text(45) +
+  labs(x = element_blank(), y = "% of Cells", fill = element_blank()) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.5, "in"))
+
+# == clone-level dataframe: fraction of each clone in each cluster (>3 cell clones only) ==========================
+clone.cluster.df <- freq.cells.df %>%
+  filter(!is.na(Tcrb_Group), CloneSize_Day8 > 3) %>%
+  count(FreqGroup, Tcrb_Group, cell_cluster) %>%
+  complete(nesting(FreqGroup, Tcrb_Group), cell_cluster, fill = list(n = 0)) %>%
+  group_by(Tcrb_Group) %>%
+  mutate(CloneSize = sum(n), frac = n / CloneSize) %>%
+  ungroup()
+
+clone.cluster.df %>% distinct(FreqGroup, Tcrb_Group) %>% count(FreqGroup)   # clones per group
+
+# == omnibus test across ALL clusters and behaviors: PERMANOVA on per-clone cluster composition, clones = replicates ==========================
+library(vegan)
+
+comp.mat <- clone.cluster.df %>%
+  select(FreqGroup, Tcrb_Group, cell_cluster, frac) %>%
+  pivot_wider(names_from = cell_cluster, values_from = frac) %>%
+  as.data.frame()
+comp.meta <- comp.mat %>% select(FreqGroup, Tcrb_Group)
+comp.mat  <- comp.mat %>% select(-FreqGroup, -Tcrb_Group) %>% as.matrix()
+
+set.seed(1)
+adonis2(comp.mat ~ FreqGroup, data = comp.meta, method = "bray", permutations = 10000)   # omnibus: 3 groups
+
+# dispersion check (PERMANOVA is sensitive to unequal spread between groups)
+permutest(betadisper(vegan::vegdist(comp.mat, "bray"), comp.meta$FreqGroup), permutations = 10000)
+
+```
+
+
+# changes in clone size 
+```{r}
+# ==== generate a dataframe for clone size in tumor and after rechallenge =====
+size.pre <- bTCR_filtered %>%
+  filter(Tcrb_Group %in% clone.df.pre$Tcrb_Group, Sample == "Prog_C235") %>% 
+  select(Tcrb_Group, d0_count = ClonePopCount) %>%
+  mutate(d0_freq = d0_count/sum(d0_count)) 
+  
+size.post <- so@meta.data %>% 
+  filter(Group == "TexProg") %>% 
+  count(Tcrb_Group, CloneBehavior) %>% mutate(d8_freq = n/sum(n)) %>% rename(d8_count = n) %>%
+  filter(!is.na(CloneBehavior))
+
+longtidunal.size.df <- merge(size.post, size.pre, by = 'Tcrb_Group')
+
+# ====  differences between groups =====
+longtidunal.size.df %>% 
+  ggplot(aes(y = log2(d8_freq/d0_freq), x = fct_reorder(CloneBehavior, -d8_freq/d0_freq))) + 
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.2, aes(color = CloneBehavior), show.legend = F) + 
+  stat_compare_means(comparisons = list(c("Divergent", "Tex-Prog Bias")), tip.length = 0)+ 
+  plot.theme + 
+  scale_color_manual(values = clone.pal) +
+  rotate_x_text(45) +
+  labs(x = element_blank(), y = "Log2 FC Clone Freq") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1, "in")) 
+
+ggsave(path = outs, filename = "09_CloneSizePerBehavior.pdf")
+
+# ==== explicit Wilcoxon test on the plotted values (verifies the p-value stat_compare_means prints on the plot) =====
+test.df <- longtidunal.size.df %>% mutate(log2FC_plot = log2(d8_freq / d0_freq))
+bias <- test.df$log2FC_plot[test.df$CloneBehavior == "Tex-Prog Bias"]
+div  <- test.df$log2FC_plot[test.df$CloneBehavior == "Divergent"]
+
+cat("n Tex-Prog Bias =", length(bias), "| n Divergent =", length(div), "\n")
+cat("median log2FC: Tex-Prog Bias =", round(median(bias), 3), "| Divergent =", round(median(div), 3), "\n")
+cat("exact ties in log2FC (among all values):", sum(duplicated(test.df$log2FC_plot)), "\n")
+
+# 1) the test stat_compare_means runs by default (wilcox.test, two-sided; exact p-value when there are no ties)
+wt <- wilcox.test(log2FC_plot ~ CloneBehavior, data = test.df)
+print(wt)
+
+# 2) normal approximation with continuity correction (what R falls back to when values are tied)
+wt.approx <- wilcox.test(log2FC_plot ~ CloneBehavior, data = test.df, exact = FALSE)
+print(wt.approx)
+
+# 3) permutation test on the Wilcoxon W statistic (no distributional assumptions, ties handled by construction)
+set.seed(22)
+W.obs <- unname(wilcox.test(bias, div, exact = FALSE)$statistic)
+W.null <- replicate(20000, {
+  perm <- sample(test.df$CloneBehavior)
+  unname(wilcox.test(test.df$log2FC_plot[perm == "Tex-Prog Bias"], test.df$log2FC_plot[perm == "Divergent"], exact = FALSE)$statistic)
+})
+perm.p <- (1 + sum(abs(W.null - mean(W.null)) >= abs(W.obs - mean(W.null)))) / (length(W.null) + 1)
+cat("permutation p (two-sided, 20000 shuffles) =", signif(perm.p, 3), "\n")
+
+# summary line to compare against the p printed on the plot
+data.frame(test = c("wilcox.test (exact if no ties)", "wilcox.test exact = FALSE", "permutation of W"),
+           p.value = c(wt$p.value, wt.approx$p.value, perm.p))
+
+
+# ==== per clone expansion =====
+N0 <- sum(size.pre$d0_count)
+N8 <- sum(size.post$d8_count)
+
+longtidunal.size.df <- longtidunal.size.df %>%
+  rowwise() %>%
+  mutate(p = fisher.test(matrix(c(d8_count, N8 - d8_count, d0_count, N0 - d0_count), 2))$p.value) %>%
+  ungroup() %>%
+  mutate(padj = p.adjust(p, "BH")) %>%
+  mutate(log2FC = log2(d8_freq / d0_freq) ,
+         stars  = if_else(padj < 0.05, "*", ""))
+
+
+longtidunal.size.df %>% 
+  ggplot(aes(x = fct_reorder(Tcrb_Group, d8_freq/d0_freq), y = log2(d8_freq/d0_freq), fill = CloneBehavior)) + 
+  geom_col() +
+  geom_text(aes(label = stars,
+              y = log2(d8_freq / d0_freq),
+              vjust = ifelse(log2(d8_freq / d0_freq) >= 0, .3, 1.3)),
+          hjust = 0.5, angle = 0, size = 4) +
+  plot.theme + 
+  scale_fill_manual(values = clone.pal) +
+  theme(axis.ticks.x = element_blank(), axis.text.x = element_blank()) +
+  labs(x = "Individual Clones", y = "Log2 FC Clone Freq") +
+  force_panelsizes(rows = unit(1.5, "in"), cols = unit(2.4, "in")) +
+  scale_y_continuous(expand = expansion(mult = c(0.1, 0.1))) 
+
+
+ggsave(path = outs, filename = "09_CloneSizeWaterfall.pdf")
+
+# ====  Fisher's exact test for expanding clones =====
+exp.df <- longtidunal.size.df %>%
+  mutate(expand = ifelse(log2FC > 0 & padj < 0.05, "exp", "no"))
+exp.tab <- table(exp.df$CloneBehavior, exp.df$expand)
+exp.tab
+fisher.test(exp.tab)
+```
+
+# pre-rechallenge heatmap with log2 FC in clone frequency (d8 vs d0), rows ordered by FC within each behavior
+```{r}
+# log2 FC per clone (d8 freq / d0 freq), matched to the rows of clone.df.pre
+fc.vec <- longtidunal.size.df$log2FC[match(clone.df.pre$Tcrb_Group, longtidunal.size.df$Tcrb_Group)]
+names(fc.vec) <- clone.df.pre$Tcrb_Group
+
+# order clones by FC (highest at top); rows keep this order within each behavior split
+fc.ord  <- order(fc.vec, decreasing = TRUE)
+pre.ord <- clone.df.pre[fc.ord, ]
+fc.ord.vec <- fc.vec[fc.ord]
+
+fc.lim <- ceiling(max(abs(fc.vec), na.rm = TRUE))
+fc.col <- circlize::colorRamp2(c(-fc.lim, 0, fc.lim), c("#2166ac", "white", "#b2182b"))   # blue (down) - red (up)
+
+make.pre.hm <- function(dat, right_anno, cluster = F) {
+  dat %>% select(-c(Tcrb_Group, CloneSize, Clone_Behavior)) %>% 
+    Heatmap(name = "Fraction of Clone",
+            show_column_names = T, border = T, col = brewer.pal(9, "Purples"), 
+            row_split = dat$Clone_Behavior,
+            cluster_rows = cluster, show_row_dend = F, show_row_names = F, show_column_dend = T,
+            row_title_rot = 0, 
+            top_annotation = columnAnnotation(` ` = colnames(.), col = list(` ` = sort.pal), show_legend = F),
+            right_annotation = right_anno,
+            width = unit(3, "cm"), height = unit(4.5, "cm"), column_dend_height = unit(0.2, "cm"), 
+            column_title = paste("n =", nrow(dat), "Tex-Prog Clones \n >3 Cells in Rechallenge"))
+}
+
+# ---- option 1: color annotation (rows ordered by FC) ----
+hm.pre.fc.col <- make.pre.hm(pre.ord, rowAnnotation(`Log2 FC` = fc.ord.vec, col = list(`Log2 FC` = fc.col),
+                                           border = T, width = unit(0.4, "cm"), show_annotation_name = F))
+
+# ---- option 2: black bar annotation (original clustered row order) ----
+hm.pre.fc.bar <- make.pre.hm(clone.df.pre, rowAnnotation(`Log2 FC` = anno_barplot(fc.vec, baseline = 0, border = T,
+                                                                                  gp = gpar(fill = "black", col = NA),
+                                                                                  ylim = c(-fc.lim, fc.lim), width = unit(1.5, "cm"))),
+                             cluster = T)
+
+# ---- option 3: grey color-scale annotation (rows ordered by FC) ----
+fc.col.grey <- circlize::colorRamp2(c(min(fc.vec, na.rm = T), max(fc.vec, na.rm = T)), c("white", "black"))
+hm.pre.fc.grey <- make.pre.hm(pre.ord, rowAnnotation(`Log2 FC` = fc.ord.vec, col = list(`Log2 FC` = fc.col.grey),
+                                                     border = T, width = unit(0.4, "cm"), show_annotation_name = F))
+
+draw(hm.pre.fc.col)
+draw(hm.pre.fc.bar)
+draw(hm.pre.fc.grey)
+
+pdf(file = file.path(outs, "09_PreRechalHM_withFC_color.pdf"), width = 5, height = 7)
+draw(hm.pre.fc.col)
+dev.off()
+
+pdf(file = file.path(outs, "09_PreRechalHM_withFC_bar.pdf"), width = 5, height = 7)
+draw(hm.pre.fc.bar)
+dev.off()
+
+pdf(file = file.path(outs, "09_PreRechalHM_withFC_grey.pdf"), width = 5, height = 7)
+draw(hm.pre.fc.grey)
+dev.off()
+```
+
+# basic dim reduction plots
+```{r}
+# all cells
+DimPlot(so, cols = cluster.pal) + 
+  plot.theme.umap + 
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(2.5, "in"))
+
+
+# cluster distribution per group  
+umap.df <- data.frame(so@meta.data,  so@reductions$umap@cell.embeddings) 
+
+groups <- c("Tcm", "TexProg")
+
+plots <- lapply(groups, function(x){ 
+
+  subset.df <- umap.df %>% filter(Group == x)
+  
+  p1 <- ggplot(data = umap.df, aes(x = umap_1, y = umap_2)) + 
+    geom_point(color = 'grey80', size = 0.5) + 
+    geom_point(data = subset.df, aes(color = cell_cluster), show.legend = F, size = 0.5) + 
+    scale_color_manual(values = cluster.pal) +
+    plot.theme.umap +
+    ggtitle(subset.df$Group %>% unique)
+  
+  p2 <- subset.df %>% count(cell_cluster) %>% mutate(n = 100*n/sum(n)) %>% 
+    ggplot(aes(x = n, y = " ", fill = cell_cluster)) + 
+    geom_col(show.legend = F) +
+    scale_fill_manual(values = cluster.pal) + 
+    plot.theme + 
+    scale_x_continuous(expand = expansion(c(0,0)), breaks = c(0,50,100)) + 
+    labs(x = "% of Cells", y = element_blank(),) + 
+    theme(axis.ticks.y = element_blank())
+  
+  stiched.plots <- plot_grid(
+    p1,
+    plot_grid(NULL, p2, NULL, ncol = 3, rel_widths = c(0.1, 0.8, 0.1)),
+    ncol = 1,
+    rel_heights = c(3.6, 1)) 
+  
+  return(stiched.plots)
+
+})
+
+do.call(plot_grid, c(plots, ncol = 2))
+
+
+```
+
+
+# DEGs between Tex-Prog Bias and Divergent: FindMarkers (Wilcoxon)
+```{r}
+so.beh <- subset(so, cells = rownames(so@meta.data)[!is.na(so$CloneBehavior)])
+DefaultAssay(so.beh) <- "RNA"
+Idents(so.beh) <- factor(so.beh$CloneBehavior, levels = c("Tex-Prog Bias", "Divergent"))
+
+fm.genes <- remove_genes(rownames(so.beh), species = "mouse", tcr = T, ig = T, cell_cycle = T, mito = T, histone = T, ribosome = T)   # drop TCR / Ig / histone / ribosomal / mito / cell cycle genes
+
+fm <- FindMarkers(so.beh, ident.1 = "Tex-Prog Bias", ident.2 = "Divergent",
+                  features = vf.clean, logfc.threshold = 0.25, test.use = "wilcox") %>%
+  rownames_to_column("gene") %>%
+  mutate(sig = case_when(p_val_adj < 0.01 & avg_log2FC > 0 ~ "Tex-Prog Bias",
+                         p_val_adj < 0.01 & avg_log2FC < 0 ~ "Divergent",
+                         TRUE ~ "ns"))
+
+write.csv(fm, file.path(outs, "9_FindMarkers_TexProgBias_vs_Divergent.csv"), row.names = FALSE)
+table(fm$sig)
+fm %>% filter(sig != "ns") %>% arrange(desc(avg_log2FC))
+
+# volcano
+tex.genes  <- c("Pdcd1", "Tigit", "Tox", "Havcr2")
+teff.genes <- c("Gzmb", "Gzmm", "S1pr5", "Ccl4", "Tnf", "Cish", "Klrb1c", "Eomes", "Cxcr3", "Itgam")
+
+fm <- fm %>% mutate(highlight = case_when(gene %in% tex.genes  ~ "Tex",
+                                          gene %in% teff.genes ~ "Teff",
+                                          TRUE ~ "other"))
+
+ggplot(fm, aes(x = avg_log2FC, y = -log10(p_val_adj))) +
+  geom_point(data = fm %>% filter(highlight == "other"), aes(color = sig), size = 1, alpha = 0.6) +
+  geom_text_repel(data = fm %>% filter(highlight != "other"),
+                  aes(label = gene), size = 3, show.legend = F, max.overlaps = Inf) +
+  geom_vline(xintercept = c(-0.25, 0.25), linetype = "dashed", color = "grey50") +
+  geom_hline(yintercept = -log10(0.01), linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = c(clone.pal, ns = "grey70")) +
+  scale_fill_manual(values = c(Tex = "#b22e25", Teff = "#3f9b9e")) +
+  plot.theme.box +
+  labs(x = "Avg Log2 FC (Tex-Prog Bias vs Divergent)", y = "-log10 adj. P", color = "DEG", fill = "Gene set") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(2.8, "in"))
+
+fm
+```
+
+
+```{r}
+saveRDS(so, file = file.path(path, "scRNA_analysis/seuratobjects/02_IntegratedClustered_withbehaviors.rds"))
+```
+
+
+# dotplot of exhaustion / effector DEGs: Tex-Prog Bias vs Divergent vs Tcm (control)
+```{r}
+hm.genes <- c("Tox", "Pdcd1", "Tigit", "S1pr5", "Tnf", "Gzmb") %>% rev
+
+# Tcm (control) cells have no CloneBehavior
+so$DEG_Group <- case_when(so$CloneBehavior == "Tex-Prog Bias" ~ "Tex-Prog Bias",
+                          so$CloneBehavior == "Divergent"     ~ "Divergent",
+                          so$Group == "Tcm"                   ~ "Tcm",
+                          TRUE ~ NA_character_)
+
+so.deg <- subset(so, cells = rownames(so@meta.data)[!is.na(so$DEG_Group)])
+so.deg$DEG_Group <- factor(so.deg$DEG_Group, levels = c( "Divergent", "Tex-Prog Bias", "Tcm"))
+DefaultAssay(so.deg) <- "RNA"
+
+DotPlot(so.deg, features = hm.genes, group.by = "DEG_Group", assay = "RNA", cluster.idents = F) +
+  coord_flip() +
+  scale_color_distiller(palette = "RdBu", direction = -1) +
+  plot.theme.box +
+  rotate_x_text(90) +
+  labs(x = element_blank(), y = element_blank()) +
+  force_panelsizes(rows = unit(2, "in"), cols = unit(1.3, "in"))
+
+
+```
+
+# Tox and Pdcd1 expression per clone
+```{r}
+tox.genes <- c("Tox", "Pdcd1")
+
+# mean log-normalized expression per clone (Tex-Prog Bias and Divergent clones only)
+clone.expr <- FetchData(so.deg, vars = c(tox.genes, "Tcrb_Group", "DEG_Group")) %>%
+  filter(DEG_Group != "Tcm", !is.na(Tcrb_Group)) %>%
+  group_by(Tcrb_Group, DEG_Group) %>%
+  summarise(n_cells = n(), across(all_of(tox.genes), mean), .groups = "drop") %>%
+  pivot_longer(all_of(tox.genes), names_to = "gene", values_to = "mean_expr")
+
+clone.expr %>%
+  ggplot(aes(x = DEG_Group, y = mean_expr)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(aes(color = DEG_Group), width = 0.2, show.legend = F) +
+  stat_compare_means(comparisons = list(c("Divergent", "Tex-Prog Bias")), tip.length = 0) +
+  facet_wrap(~gene, scales = "free_y") +
+  scale_color_manual(values = clone.pal) +
+  plot.theme +
+  rotate_x_text(45) +
+  labs(x = element_blank(), y = "Mean Expression per Clone") +
+  force_panelsizes(rows = unit(2, "in"), cols = unit(1.2, "in"))
+
+```

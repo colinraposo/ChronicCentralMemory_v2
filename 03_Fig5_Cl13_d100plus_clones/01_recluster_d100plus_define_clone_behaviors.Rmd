@@ -1,0 +1,525 @@
+# load common libraries + load SO + set plot themes
+```{r}
+library(tidyverse) 
+library(Seurat)
+library(RColorBrewer)
+library(viridis)
+library(cowplot)
+library(ggridges)
+library(ggrepel)
+library(data.table)
+library(ComplexHeatmap)
+library(ggpubr)
+library(ComplexHeatmap)
+library(circlize)
+library(ggridges)
+library(ggh4x)
+
+outs <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Manuscripts/Chronic Memory Cell/Analysis - revision/fig. 3 - clones/outs"
+```
+
+# plot themes
+```{r}
+# palette
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem 1" = "#f8a523",
+  "Tem 2" = "#f6d13a",
+  "Tex-Term" = "#b31e0e",
+  "Tex-Prog" = "#a94d9a",
+  "ISG" = "#a0a1d1"
+  )
+
+clone.pal <- c("Divergent" = "#e6af7c",
+               "Tcm Bias" = "#65c7ca",
+               "Tex Bias" = "#bf3619",
+               "Tem 1 Bias" = "#f8a523",
+               "Tem 2 Bias" = "#f6d13a"
+               )
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        strip.background = element_rect(fill = NA),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+
+plot.theme.box <- theme_cowplot() + theme(
+  plot.title = element_text(hjust = 0.5, face = "plain"),
+  axis.line = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 1),
+  plot.subtitle = element_text(hjust = 0.5, face = "plain")
+  )
+```
+
+# remove genes seurat helper function
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+
+# import seurat object
+```{r}
+## this dataset was processed on the VM in the CR120/1C
+so <- readRDS("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR179\ -\ Library\ Prep\ of\ RP-Pool1/scRNA\ data/SeuratObjectProcessed_scRNATCR_antiPDL1.rds")
+
+
+so@meta.data$clone_id <- paste(so$cdr3s_nt, so$orig.ident, so$multiseq_class)
+
+# dimplot
+DimPlot(so) & plot.theme.umap
+
+# append group info count and plot cells per group 
+so$Group2 %>% table
+
+so@meta.data <- so@meta.data %>% mutate(Group = case_when(
+  Group2 == "aPDL1" ~ "Cl13 d100+ (aPDL1)",
+  Group2 == "Arm" ~ "Arm d60+",
+  Group2 == "Cl13 d100+" ~ "Cl13 d100+",
+  Group2 == "PBS" ~ "Cl13 d100+", 
+  Group2 == "Cl13 d21-26" ~ "Cl13 d21-26"
+))
+
+DimPlot(so, split.by = "Group", ncol = 4) & plot.theme.umap
+```
+
+# recluster cells from d100+ LCMV-Cl13
+```{r}
+#  =============== select only d100+ cells =============== 
+so@meta.data$Group %>% table
+
+so@meta.data$keep <- "No"
+so@meta.data$keep[so@meta.data$Group == "Cl13 d100+"] <- "Yes"
+DefaultAssay(so) <- "integrated"
+table(so$Group, so$keep)
+
+so.d100 <- subset(so, keep == "Yes")
+
+#  =============== data processing =============== 
+DefaultAssay(so.d100) <- "integrated"
+# NormalizeData is not needed here (already performed in RPCA)
+so.d100 <- FindVariableFeatures(so.d100)    
+vf.clean <- remove_genes(VariableFeatures(so.d100), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so.d100 <- ScaleData(so.d100)
+so.d100 <- RunPCA(so.d100, features = vf.clean)
+
+
+#  =============== clustering and dim reduction =============== 
+so.d100 <- RunUMAP(so.d100, reduction = "pca", dims = 1:12, verbose = FALSE)
+so.d100 <- FindNeighbors(so.d100, reduction = "pca", dims = 1:12, verbose = FALSE)
+so.d100 <- FindClusters(so.d100, resolution = 0.2, verbose = FALSE)
+
+DimPlot(so.d100, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+DimPlot(so.d100, split.by = "Group", group.by = "orig.ident", label = TRUE, repel = TRUE, pt.size = 0.3, shuffle = TRUE) 
+
+# =============== find markers and rename clusters =============== 
+DefaultAssay(so.d100) <- "RNA"
+all.markers <- FindAllMarkers(so.d100, features = vf.clean, only.pos = T, logfc.threshold = 0.25, assay = "RNA", test.use = "wilcox", verbose = T)
+top10 <- all.markers %>% group_by(cluster) %>% slice_max(order_by = avg_log2FC, n = 10)
+top10
+
+# export per-cluster DEGs
+write.csv(all.markers, file = paste0(outs, "/01_d100_DEGs_per_cluster.csv"), row.names = FALSE)
+
+DotPlot(so.d100, features = c("Cx3cr1", "Tcf7", "Slamf6", "Pdcd1", "Tox", "Sell"), cluster.idents = T)
+FeaturePlot(so.d100, features = c("Cx3cr1", "Tcf7", "Slamf6", "Pdcd1", "Tox", "Sell"))
+
+
+so.d100@meta.data$cell_cluster <- NA
+so.d100@meta.data$cell_cluster[so.d100$seurat_clusters == "0"] <- "Tem 1"
+so.d100@meta.data$cell_cluster[so.d100$seurat_clusters == "1"] <- "Tcm"
+so.d100@meta.data$cell_cluster[so.d100$seurat_clusters == "2"] <- "Tem 2"
+so.d100@meta.data$cell_cluster[so.d100$seurat_clusters == "3"] <- "Tex-Term"
+so.d100@meta.data$cell_cluster[so.d100$seurat_clusters == "4"] <- "ISG"
+so.d100@meta.data$cell_cluster[so.d100$seurat_clusters == "5"] <- "Tex-Prog"
+
+DimPlot(so.d100, group.by = "cell_cluster")
+Idents(so.d100) <- factor(so.d100$cell_cluster, levels = names(clusterpal))
+DimPlot(so.d100) & 
+  scale_color_manual(values = clusterpal) & plot.theme.umap &
+  force_panelsizes(rows = unit(3, "in"), cols = unit(3, "in"))
+
+```
+
+# Cl13 d100+: define clone behaviors
+```{r}
+
+exp.clones <- so.d100@meta.data %>% filter(Group == "Cl13 d100+", chains =="ab") %>% 
+  dplyr::count(clone_id, name = "CloneSize") %>% 
+  mutate(CloneFreq = CloneSize / sum(CloneSize)) %>% ungroup %>% 
+  select(clone_id, CloneFreq, CloneSize) %>% filter(CloneSize > 3)
+
+# phenotype proportion per clone
+clone.df <- so.d100@meta.data %>% filter(clone_id %in% exp.clones$clone_id) %>% 
+  dplyr::count(cell_cluster, clone_id) %>%
+  group_by(clone_id) %>% mutate(n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster, values_from = n) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0))) %>% 
+  left_join(exp.clones) 
+clone.df
+
+clone.df$CloneSize %>% median
+
+clone.df %>% select(-c(clone_id, CloneSize, CloneFreq, CloneSize)) %>% Heatmap(show_column_names = T, border = T, col= brewer.pal(9, "Purples"))
+
+# cluster clones based on clone proportions
+set.seed(22)
+clusters <- kmeans(clone.df %>% select(-c(clone_id, CloneSize, CloneFreq)), centers = 5, nstart = 50)
+clone.df$Clone_Behavior <- clusters$cluster
+
+# rename clusters
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "1"] <- "Tem 2 Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "2"] <- "Tem 1 Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "3"] <- "Tex Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "4"] <- "Tcm Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "5"] <- "Divergent"
+
+clone.df$Clone_Behavior <- factor(clone.df$Clone_Behavior, levels = c("Tcm Bias", "Tem 1 Bias", "Tem 2 Bias", "Tex Bias", "Divergent"))
+
+# heatmaps
+col.annot <- columnAnnotation(` `  = select(clone.df, -c(clone_id, Clone_Behavior, CloneFreq,  CloneSize)) %>% colnames(), 
+              col = list(` ` = clusterpal), show_legend = F)
+size.annot <- rowAnnotation(` ` = anno_barplot(clone.df$CloneFreq %>% log2, baseline = "min"))
+
+clone.hm <- clone.df %>% select(-c(clone_id, Clone_Behavior, CloneSize, CloneFreq)) %>% 
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col= brewer.pal(9, "Purples"), 
+          row_split = clone.df$Clone_Behavior, cluster_row_slices = FALSE,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0, 
+          width = unit(9*0.7, "cm"), height = unit(9*0.7, "cm"), column_dend_height = unit(0.2, "cm"),
+          top_annotation = col.annot, right_annotation = size.annot,
+          column_title = paste0("n=", clone.df$clone_id %>% length(), " Clones >3 Cells") 
+          )
+
+clone.hm
+
+clone.df %>% filter(Clone_Behavior == "Tcm Bias") %>% summarise(Tcm = median(Tcm))
+
+```
+
+# Representative clones UMAP
+```{r}
+# select some of the top clones from each behavior 
+clone.df %>% group_by(Clone_Behavior) %>% slice_max(n = 20, order_by = CloneSize)
+
+# dim reduction plots
+umap.df <- data.frame(so.d100@meta.data,  so.d100@reductions$umap@cell.embeddings)
+
+umap.df
+
+# vector of clones
+var.list <- c(
+  "Tcm Bias"       = "TRB:TGTGCTAGCAGTTTCAGGGGTGAACAGTACTTC;TRA:TGTGCTGCTCTTACAGAAGGTGCAGATAGACTCACCTTT CR119 Chron_d100_3",
+  "Tem 1 Bias"     = "TRB:TGTGCCAGCAGACGGACAGCTTCCAACGAAAGATTATTTTTC;TRA:TGTGCTGTGAGCATGGACTACAGCAACAACAGACTTACTTTG CR119 Chron_d100_4",
+  "Tem 2 Bias"     = "TRB:TGTGCCAGCGGTGATGAGACTGGGGGGGCGCGCGAACAGTACTTC;TRA:TGTGCTATGAGAGAGGGCCGAGGTTATAACCAGGGGAAGCTTATCTTT CR120 Ctrl_003",
+  "Tex Bias"       = "TRB:TGTGCCAGCAGTTTCTGGGACAGTAACTATGCTGAGCAGTTCTTC;TRA:TGTGCTATGAGAGAGGGCCAGGGATTAACCTTC CR120 Ctrl_003",
+  "Divergent"      = "TRB:TGTGCTAGCAGTTCGCCAGAAAACACCTTGTACTTT;TRA:TGTGCTCTGGGGAACACGGGTTACCAGAACTTCTATTTT CR119 Chron_d100_5"
+)
+
+plots <- lapply(names(var.list), function(behavior) {
+  x <- var.list[[behavior]]
+  subset <- umap.df %>% subset(clone_id == x)
+  
+  ggplot(umap.df, aes(x = umap_1, y = umap_2)) +
+    geom_point(color = "grey80", size = 1) +
+    geom_point(data = subset, size = 1.4, aes(color = cell_cluster)) +
+    scale_color_manual(values = clusterpal) +
+    ggtitle(behavior) +
+    plot.theme.umap + NoLegend() +
+    theme(plot.title = element_text(hjust = 0.5, face = "plain")) +
+    force_panelsizes(rows = unit(2, "in"), cols = unit(2, "in"))
+})
+
+do.call(plot_grid, c(plots, ncol = 5))
+
+```
+
+# hypergeometric test
+```{r}
+# background = all cells in expanded clones (same cell set as clone.df)
+bg <- so.d100@meta.data %>% filter(clone_id %in% exp.clones$clone_id)
+N  <- nrow(bg)
+bg.counts <- table(bg$cell_cluster)   # K for each cluster
+
+# each clone's dominant cluster (ties broken by first max)
+skew.df <- bg %>%
+  dplyr::count(clone_id, cell_cluster, name = "k") %>%
+  group_by(clone_id) %>%
+  mutate(n = sum(k)) %>%                       # clone size
+  slice_max(k, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  dplyr::rename(dominant_cluster = cell_cluster) %>%
+  mutate(
+    K = as.integer(bg.counts[as.character(dominant_cluster)]),
+    # P(X >= k): clone has k+ cells in its dominant cluster
+    p_hyper = phyper(k - 1, K, N - K, n, lower.tail = FALSE),
+    p_adj = p.adjust(p_hyper, method = "BH"),   # BH across all clones, post hoc
+    fate_restricted = p_adj < 0.05
+  ) %>%
+  left_join(clone.df %>% select(clone_id, Clone_Behavior), by = "clone_id")
+
+# fate-restricted clones per behavior
+restricted.summary <- skew.df %>%
+  group_by(Clone_Behavior) %>%
+  summarise(n_clones = n(),
+            n_restricted = sum(fate_restricted),
+            pct_restricted = round(100 * n_restricted / n_clones, 1),
+            .groups = "drop")
+restricted.summary
+
+# overall
+table(skew.df$fate_restricted)
+
+# plot
+restricted.summary <- skew.df %>%
+  group_by(Clone_Behavior) %>%
+  summarise(n_clones = n(),
+            n_restricted = sum(fate_restricted),
+            pct_restricted = 100 * n_restricted / n_clones,
+            .groups = "drop") %>%
+  mutate(Clone_Behavior = factor(Clone_Behavior,
+                                 levels = Clone_Behavior[order(-pct_restricted)]))
+
+ggplot(restricted.summary, aes(x = Clone_Behavior, y = pct_restricted, fill = Clone_Behavior)) +
+  geom_col(width = 0.9) +
+  geom_text(aes(label = paste0(n_restricted, "/", n_clones)),
+            angle = 90, hjust = -0.2, vjust = 0.5, size = 4.5) +
+  scale_fill_manual(values = clone.pal) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = NULL, y = "% of Clones Fate-Restricted") +
+  plot.theme +
+  theme(legend.position = "none") + rotate_x_text(90) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.3, "in"))
+
+```
+# permutation test for fate restriction
+```{r}
+set.seed(22)
+n.perm <- 1000
+
+bg <- so.d100@meta.data %>% filter(clone_id %in% exp.clones$clone_id)
+N <- nrow(bg)
+bg.counts <- table(bg$cell_cluster)
+
+run_skew <- function(clone, cluster) {
+  tab  <- table(clone, factor(cluster, levels = names(bg.counts)))
+  n    <- rowSums(tab)
+  k    <- apply(tab, 1, max)
+  dom  <- colnames(tab)[max.col(tab, ties.method = "first")]
+  K    <- as.integer(bg.counts[dom])
+  p    <- phyper(k - 1, K, N - K, n, lower.tail = FALSE)
+  data.frame(clone_id = rownames(tab), p = p, padj = p.adjust(p, method = "BH"))
+}
+
+# observed
+obs <- run_skew(bg$clone_id, bg$cell_cluster) %>%
+  mutate(nlp = -log10(pmax(padj, 1e-300)),
+         sig = ifelse(padj < 0.05, "P < 0.05", "ns")) %>%
+  arrange(desc(nlp)) %>%
+  mutate(rank = row_number())
+obs.total <- sum(obs$padj < 0.05)
+
+# permutations: one loop, keep adjusted p-values for both plots
+perm.padj <- lapply(seq_len(n.perm), function(i) {
+  shuf <- bg %>% mutate(clone_perm = sample(clone_id))   # shuffle clone labels across all cells
+  run_skew(shuf$clone_perm, shuf$cell_cluster)$padj
+})
+
+# for ranked plot
+perm.df <- lapply(seq_along(perm.padj), function(i) {
+  data.frame(perm = i, nlp = sort(-log10(pmax(perm.padj[[i]], 1e-300)), decreasing = TRUE)) %>%
+    mutate(rank = row_number())
+}) %>% bind_rows()
+
+# for histogram
+perm.total <- sapply(perm.padj, function(x) sum(x < 0.05))
+
+# summary
+cat("Observed restricted:", obs.total, "of", nrow(obs), "clones\n")
+cat("Expected under shuffle: mean", mean(perm.total),
+    " 95% interval", quantile(perm.total, c(0.025, 0.975)), "\n")
+cat("Empirical p:", (sum(perm.total >= obs.total) + 1) / (n.perm + 1), "\n")
+
+perm.df
+
+# plot a: ranked -log10 p, observed vs shuffled
+ggplot() +
+  ggrastr::geom_point_rast(data = perm.df, aes(x = rank, y = nlp, color = "Shuffled (1000 permutations)"),
+             size = 0.6, raster.dpi = 600, dev = "ragg") +   # rasterized so illustrator doesn't have to render ~200k points
+  geom_point(data = obs, aes(x = rank, y = nlp, color = sig), size = 1.2) +
+  scale_color_manual(
+    values = c("P < 0.05" = "#8B1A10", "ns" = "grey40", "Shuffled (1000 permutations)" = "grey80"),
+    breaks = c("P < 0.05", "ns", "Shuffled (1000 permutations)"),
+    guide = guide_legend(override.aes = list(size = 2.5, alpha = 1))) +
+  labs(x = "Clones", y = expression(-Log[10]~italic(P)~value), color = NULL) +
+  plot.theme +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(4, "in"))
+
+# plot b: histogram of # restricted clones under shuffle
+ggplot(data.frame(restricted = perm.total), aes(restricted)) +
+  geom_histogram(binwidth = 1, fill = "grey80", color = "black") +
+  geom_vline(xintercept = obs.total, color = "#8B1A10", linewidth = 1) +
+  labs(x = "# fate-restricted clones", y = "Permutations") +
+  plot.theme  +
+  force_panelsizes(rows = unit(2, "in"), cols = unit(2, "in"))
+```
+
+# proportion of the cTcm pool in different clone behaviors
+```{r}
+temp1 <- so.d100@meta.data %>% filter(chains == "ab") %>% select(barcode, clone_id, clone_id, cell_cluster)
+clone.behaviors <- ungroup(clone.df) %>% select(clone_id, Clone_Behavior) 
+
+temp2 <- left_join(temp1, clone.behaviors, by = "clone_id") %>%
+  mutate(Clone_Behavior = ifelse(is.na(Clone_Behavior), "Non-Expanded", as.character(Clone_Behavior)))
+
+beh.levels <- c("Tcm Bias", "Tem 1 Bias", "Tem 2 Bias", "Divergent", "Tex Bias", "Non-Expanded")
+pal <- c(clone.pal, "Non-Expanded" = "grey70")
+
+temp2
+
+# percent of each cell cluster belonging to each clone behavior
+temp2 %>%
+  mutate(
+    Clone_Behavior = factor(Clone_Behavior, levels = beh.levels),
+    cell_cluster = factor(cell_cluster, levels = names(clusterpal))
+    ) %>%
+  count(Clone_Behavior, cell_cluster) %>%
+  group_by(cell_cluster) %>% mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
+  ggplot(aes(x = cell_cluster, y = pct, fill = Clone_Behavior)) +
+  geom_col() +
+  plot.theme +
+  scale_fill_manual(values = pal, drop = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.02))) +
+  labs(x = NULL, y = "% of Cell Cluster in Clone Behavior") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(2, "in")) +
+  rotate_x_text(45)
+
+```
+
+# DEGs among cTcm grouped by clone behavior
+```{r}
+# isolate just Tcm in new object and append clone behavior =======
+## select cTcm only in Expanded Clones
+so.tcm <- subset(so.d100, cell_cluster == "Tcm")
+so.tcm$keep <- "No"
+so.tcm$keep[so.tcm$clone_id %in% clone.df$clone_id] <- "Yes"
+so.tcm <- subset(so.tcm, keep == "Yes")
+so.tcm$Clone_Behavior <- clone.df$Clone_Behavior[match(so.tcm$clone_id, clone.df$clone_id)]
+
+# Find DEGs
+Idents(so.tcm) <- "Clone_Behavior"
+DefaultAssay(so.tcm) <- "RNA"
+
+# variable features (needs to be defined before the DEG tests below)
+so.tcm <- FindVariableFeatures(so.tcm)
+vf.tcm <- remove_genes(VariableFeatures(so.tcm), species = "mouse", tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+
+tcm.vs.all <- FindMarkers(so.tcm, ident.1 = "Tcm Bias", ident.2 = NULL,   # NULL = all other behaviors
+                          features = vf.tcm, only.pos = F, logfc.threshold = 0,
+                          min.pct = 0.1, test.use = "wilcox", verbose = T) %>%
+  rownames_to_column("gene") %>%
+  mutate(sig = case_when(p_val_adj < 0.01 & avg_log2FC > 0.25 ~ "Up in Tcm Bias",
+                         p_val_adj < 0.01 & avg_log2FC < -0.25 ~ "Down in Tcm Bias",
+                         TRUE ~ "ns"))
+
+tcm.vs.all %>% filter(sig != "ns")
+
+# export significant DEGs: Tcm Bias vs. other behaviors
+write.csv(tcm.vs.all %>% filter(sig != "ns"), file = paste0(outs, "/01_d100_DEGs_TcmBias_vs_Others.csv"), row.names = FALSE)
+
+
+# volcano plot
+tcm.vs.all %>%
+  mutate(label = ifelse(gene %in% c("Sell", "Cd8b1", "Ccr7", "Cd8a", "Klre1", 'Tox', "Zeb2", "Cx3cr1", "Jun"), gene, NA)) %>%
+  ggplot(aes(avg_log2FC, -log10(pmax(p_val_adj, 1e-300)), color = sig)) +
+  geom_point(size = 2) +
+  ggrepel::geom_text_repel(aes(label = label), 
+                           box.padding = 0.3, point.padding = 0.6, 
+                           min.segment.length = 0.2,
+                           max.overlaps = 5, 
+                           seed = 22, show.legend = F) +
+  scale_color_manual(values = c("Up in Tcm Bias" = "#65c7ca",
+                                "Down in Tcm Bias" = "#e6af7c", 
+                                "ns" = "grey70")) +
+  labs(x = "Log2 Fold-Change", y = expression(-Log10~italic(P)~Value), color = NULL) +
+  coord_cartesian(xlim = c(-2, 2)) +   # x bounds shared with d21 Tex-Prog volcano
+  plot.theme.box +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(2.5, "in"))
+
+```
+
+```{r}
+genes <- c("Tox", "Zeb2", "Jun", "Ccr7")
+
+DefaultAssay(so.tcm) <- "RNA"
+
+# log-normalized expression per Tcm cell (so.tcm = Tcm cells from expanded clones only)
+cm.expr <- FetchData(so.tcm, vars = c(genes, "clone_id", "Clone_Behavior")) %>%
+  mutate(Clone_Behavior = as.character(Clone_Behavior))
+
+# average expression per clone (within Tcm cells only)
+clone.expr <- cm.expr %>%
+  group_by(clone_id, Clone_Behavior) %>%
+  summarise(n_prog_cells = n(), across(all_of(genes), mean), .groups = "drop") %>%
+  mutate(Group = ifelse(Clone_Behavior == "Tcm Bias", "Tcm Bias", "Other"),
+         Group = factor(Group, levels = c("Tcm Bias", "Other"))) %>%
+  pivot_longer(all_of(genes), names_to = "gene", values_to = "mean_expr") %>%
+  mutate(gene = factor(gene, levels = genes))
+
+# clones per group
+clone.expr %>% distinct(clone_id, Group) %>% dplyr::count(Group)
+
+# plot
+ggplot(clone.expr, aes(x = Group, y = mean_expr)) +
+  geom_boxplot(outlier.shape = NA, fill = NA, color = "black", width = 0.6) +
+  geom_jitter(aes(color = Clone_Behavior), width = 0.15, size = 1) +
+  stat_compare_means(comparisons = list(c("Tcm Bias", "Other")), method = "wilcox.test", label = "p.format", tip.length = 0.0) +
+  facet_wrap(~gene, scales = "free", ncol = 4) +
+  scale_color_manual(values = clone.pal) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  labs(x = NULL, y = "Mean Expression per Clone (Among Tcm)", color = NULL) +
+  plot.theme +
+  theme(strip.background = element_rect(fill = NA),
+        strip.text = element_text(face = "italic")) +
+  rotate_x_text(45) +
+  force_panelsizes(rows = unit(1.8, "in"), cols = unit(.6, "in"))
+
+```
+
+
+
+
+# export clustered object
+```{r}
+so.d100$Clone_Behavior <- clone.df$Clone_Behavior[match(so.d100$clone_id, clone.df$clone_id)]  # NA = not in an expanded clone
+saveRDS(so.d100, file = paste0(outs, "/01_d100_clustered.rds"))
+```

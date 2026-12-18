@@ -1,0 +1,1751 @@
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(ChrAccR)
+  library(DESeq2)
+  library(GenomicRanges)
+  library(chi)
+  library(BSgenome.Mmusculus.UCSC.mm10)
+  library(TxDb.Mmusculus.UCSC.mm10.ensGene)
+  library(ggpubr)
+  library(RColorBrewer)
+  library(MetBrewer)
+  library(ComplexHeatmap)
+  library(cowplot)
+  library(parallel)
+  library(viridis)
+  library(ChIPseeker)
+  library(TxDb.Mmusculus.UCSC.mm10.knownGene)
+  library(ggridges)
+  library(ggh4x)
+  library(ggrastr)
+  library(chromVAR)
+  library(SummarizedExperiment)
+  library(motifmatchr)
+  library(chromVARmotifs)
+})
+
+outs <- "~/Experiments/CR76_bATACseq_Cl13andArmMem/Analysis/6_ForPaper/revision_outs"
+
+plot.theme.pca <- theme_bw() + 
+  theme(plot.title = element_text(hjust =  0.5 , size = 14, color = "black"),
+        plot.subtitle = element_text(hjust = 0.5 , size = 10, color = "black"), 
+        axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(size = 12),
+        axis.ticks = element_line(color = "black", linewidth = 0.7), 
+        strip.background = element_blank(), strip.text = element_text(hjust = 0, size = 11),
+        panel.border = element_rect(colour = "black", linewidth = 0.7), 
+        panel.grid = element_blank()
+        )
+
+
+plot.theme.box <- theme_cowplot() + theme(
+  plot.title = element_text(hjust = 0.5, face = "plain"),
+  axis.line = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 1),
+  plot.subtitle = element_text(hjust = 0.5, face = "plain")
+  )
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), 
+                                      strip.background = element_rect(fill = "transparent"), strip.text = element_text(size = 14),)
+
+my.pal <-  c("28 dpi: Tex-Term" = "#8a0000", 
+  "28 dpi: Tex-Int" = "#de311e", 
+  "28 dpi: Tex-KLR" = "#E27E73" ,
+  "28 dpi: Tex-Prog" = "#f285ae" , 
+  "28 dpi: Tex-Prog CD62L+" = "#a0a1d1" , 
+  "100+ dpi: cTem_1" = "#f8a523",
+  "100+ dpi: cTem_2" = "#f6d13a",
+  "100+ dpi: Tex-Prog" ="#a94d9a",
+  "100+ dpi: cTcm" = "#65c7ca", 
+  "cTem_1" = "#f8a523",
+  "cTem_2" = "#f6d13a",
+  "Tex-Prog" ="#a94d9a",
+  "cTcm" = "#65c7ca", 
+  "Arm: aTem" = "#e6af7c",
+  "Arm: aTcm" = "#03509a", 
+  
+  "cTem1" = "#f8a523",
+  "cTem2" = "#f6d13a",
+  "TexInt" = "#de311e",
+  "TexKLR" = "#E27E73" ,
+  "aTem" = "#e6af7c"
+  
+  
+  )
+
+# get differential peaks function
+getDiffPeaks <- function(dds, dsa, group_name, group1, group2, FDR_cutoff=0.01){
+  coords <- getCoord(dsa, 'peaks')
+  diffPeaks <- results(dds, contrast = c(group_name, group1, group2)) %>% as.data.frame()
+  stopifnot(all((diffPeaks %>% rownames()) == coords@elementMetadata$name))
+  coords@elementMetadata %>% cbind(.,diffPeaks)-> coords@elementMetadata
+  coords <- coords[!is.na(coords$padj)]
+  out.coords <- coords[coords$padj<=FDR_cutoff]
+  return(out.coords[order(out.coords$log2FoldChange, decreasing = T)])
+}
+
+```
+
+# load DsATAC chromatin accessibility dataset - subset and rename samples 
+```{r}
+#output from the ATAC-seq processing pipeline
+dsa <- loadDsAcc('~/Experiments/CR76_bATACseq_Cl13andArmMem/rawdata/atac_data_filtered')
+# excluding groups
+## naive was just a control
+## d167 Term - no replicate - stats cannot be calculated
+## 62Lneg from Arm is heterogeneous and not very informative
+dsa <- dsa %>% subset(!dsa@sampleAnnot$sampleGroup %in% c("Arm_d167_Naive", "C13_d167_Term", "Arm_d167_62Lneg")) 
+
+# define groupnames
+name.df <- c("C13_d028_Term" = "28 dpi: Tex-Term",
+  "C13_d028_KLR" = "28 dpi: Tex-KLR" ,
+  "C13_d028_Int" = "28 dpi: Tex-Int" ,
+  "C13_d028_62Lneg" = "28 dpi: Tex-Prog",
+  "C13_d028_62Lpos" =  "28 dpi: Tex-Prog CD62L+",
+  
+  
+  "C13_d167_KLR" =  "100+ dpi: cTem_1",
+  "C13_d167_Int" =  "100+ dpi: cTem_2",
+  "C13_d167_62Lneg" = "100+ dpi: Tex-Prog",
+  "C13_d167_62Lpos" = "100+ dpi: cTcm",
+
+  "Arm_d167_Teff"  = "Arm: aTem",
+  "Arm_d167_62Lpos" = "Arm: aTcm") %>% as.data.frame()
+
+
+oldnames <- rownames(name.df)
+newnames <- name.df$.
+
+# rename samples by group
+dsa@sampleAnnot <- dsa@sampleAnnot %>%
+  mutate(sampleGroup = ifelse(sampleGroup %in% oldnames, newnames[match(sampleGroup, oldnames)], sampleGroup)) %>%
+  mutate(sampleId = paste(sampleGroup, substr(sampleId, 3,3), sep = "_"))
+
+```
+
+# calculate DE-SEQ + var stabilizing + pick out 10,000 most variable peaks (OCR)
+```{r}
+# calculate DESeq2 + variance stabilizing
+dds <- getDESeq2Dataset(dsa, regionType='peaks', designCols="sampleGroup")
+vst <- vst(dds, blind = F)
+
+# fetch top 10,000 most variable peaks
+topvarpeaks <- head(order(-rowVars(assay(vst))), 10000)
+
+# calculate PCA on top 10,000 OCR
+pca <- plotPCA(vst, intgroup= "sampleGroup", ntop=10000)
+
+# cluster samples by kmeans
+set.seed(123)
+clusters <- kmeans(t(assay(vst)[topvarpeaks,]), centers = 5)
+clusters$cluster
+
+vst@assays@data@listData[[1]]
+
+# plot PCA
+pca$data %>% mutate(sampleGroup = factor(sampleGroup, levels = names(my.pal))) %>% 
+  ggplot(aes(x = PC1, y = PC2, fill = sampleGroup)) + 
+    geom_point(size = 4, shape = 21) + 
+      plot.theme.pca +
+      scale_fill_manual(values = my.pal, name = element_blank()) +
+      labs(x = pca$labels[[2]], y = pca$labels[[1]], title = "ATAC-Seq (Top 10,000 Peaks)")
+
+
+pca$data
+
+```
+
+
+# find all peaks and cluster
+```{r}
+ocr_persample_zscore <- assay(vst)[topvarpeaks,] %>% ArchR:::.rowZscores()
+
+set.seed(123)
+kmeans.cluster <- kmeans(ocr_persample_zscore, centers = 4)
+kmeans.cluster$cluster[kmeans.cluster$cluster == "1"] <- "C1: Effector"
+kmeans.cluster$cluster[kmeans.cluster$cluster == "2"] <- "C2: Exhausted"
+kmeans.cluster$cluster[kmeans.cluster$cluster == "3"] <- "C3: Memory-Like"
+kmeans.cluster$cluster[kmeans.cluster$cluster == "4"] <- "C4: Central Memory"
+
+hm.df <- ocr_persample_zscore %>% as.data.frame()
+
+hm.df[hm.df > 2] <- 2
+hm.df[hm.df < -2] <- -2
+
+hm.annot <- columnAnnotation(` ` = dsa@sampleAnnot$sampleGroup, col = list(` ` = my.pal), show_legend = F)
+
+colnames(hm.df) <- c("28dpi_Term_A", "28dpi_Term_B", "28dpi_Term_C",  "28dpi_KLR_A", "28dpi_KLR_B", "28dpi_KLR_C", "28dpi_Int_A", "28dpi_Int_B", "28dpi_Int_C", 
+                     "28dpi_62L+_A", "28dpi_62L+_B", "28dpi_62L+_C", "28dpi_Prog_A",  "28dpi_Prog_B", "28dpi_Prog_C",
+                     "100dpi_cTem1_A", "100dpi_cTem1_B", "100dpi_cTem1_C", "100dpi_cTem2_A", "100dpi_cTem2_B", "100dpi_cTem2_C", 
+                     "100dpi_cTcm_A", "100dpi_cTcm_B", "100dpi_cTcm_C", "100dpi_Prog_A",  "100dpi_Prog_B", "100dpi_Prog_C",
+                     "Arm_aTem_A", "Arm_aTem_B", "Arm_aTem_C", "Arm_aTcm_A", "Arm_aTcm_B", "Arm_aTcm_C"
+                     )
+
+hm <- hm.df %>% Heatmap(name = "Z Score",
+                        show_row_names = F, show_column_names = T, row_title_rot = 0, row_gap = unit(0, "mm"), column_dend_height = unit(8, "mm"),
+                        cluster_columns = T, cluster_rows = F,
+                        col = brewer.pal(9, 'RdYlBu') %>% rev, 
+                        row_split = kmeans.cluster$cluster,
+                        border = T, 
+                        width = unit(6, "in"), height = unit(7, "in"), 
+                        top_annotation = hm.annot, use_raster = T, raster_quality=10
+)
+
+hm
+
+# annotate peaks
+annotated_peaks <- vst@rowRanges %>%
+    annotatePeak(tssRegion=c(-3000, 3000),
+                         TxDb=TxDb.Mmusculus.UCSC.mm10.knownGene, annoDb="org.Mm.eg.db", verbose = F) %>% 
+      as.data.frame() 
+    # filter for only peaks that are plotted and put in same order
+    annotated_peaks <- annotated_peaks %>% filter(name %in% rownames(hm.df)) %>%
+      mutate(name = factor(name, levels = rownames(hm.df))) %>%
+      arrange(name)
+    
+cbind(annotated_peaks, cluster = kmeans.cluster$cluster) %>% dplyr::count(SYMBOL,  cluster) %>%
+  group_by(cluster) %>% slice_max(order_by = n, n = 50, with_ties = F) %>%
+  ggplot(aes(y = fct_reorder(SYMBOL, n), x = n)) + geom_col() + facet_wrap(~cluster, scales = "free", ncol = 6)
+
+annotated_peaks_clusters_counts <- cbind(annotated_peaks, cluster = kmeans.cluster$cluster) %>% dplyr::count(SYMBOL,  cluster) %>%
+  group_by(cluster) 
+
+annotated_peaks_clusters <- cbind(annotated_peaks, cluster = kmeans.cluster$cluster) %>% dplyr::select(seqnames, start, end, width, strand, cluster,SYMBOL, geneId, distanceToTSS, annotation)
+
+annotated_peaks
+```
+
+# print out top peaks for publication
+```{r}
+library(writexl)
+# rename z-scores (raw values, not clipped as we did for heatmap)
+z.scores <- ocr_persample_zscore %>% as.data.frame()
+colnames(z.scores) <- c("28dpi_Term_A", "28dpi_Term_B", "28dpi_Term_C",  "28dpi_KLR_A", "28dpi_KLR_B", "28dpi_KLR_C", "28dpi_Int_A", "28dpi_Int_B",
+                                  "28dpi_Int_C", "28dpi_62L+_A", "28dpi_62L+_B", "28dpi_62L+_C", "28dpi_Prog_A",  "28dpi_Prog_B", "28dpi_Prog_C",
+                                  "100dpi_cTem1_A", "100dpi_cTem1_B", "100dpi_cTem1_C", "100dpi_cTem2_A", "100dpi_cTem2_B", "100dpi_cTem2_C", 
+                                  "100dpi_cTcm_A", "100dpi_cTcm_B", "100dpi_cTcm_C", "100dpi_Prog_A",  "100dpi_Prog_B", "100dpi_Prog_C",
+                                  "Arm_aTem_A", "Arm_aTem_B", "Arm_aTem_C", "Arm_aTcm_A", "Arm_aTcm_B", "Arm_aTcm_C"
+                     )
+
+top1000.var.peaks.table <- cbind(annotated_peaks_clusters %>% rename("seqnames" = "chromosome", "SYMBOL" = "GeneName"),  z.scores)
+
+# write_xlsx(top1000.var.peaks.table, path = paste0(outs, "/6C_Top10000VarPeaks.xlsx"))
+
+
+```
+
+# quantify peak accessibility per cluster / sample 
+```{r}
+library(lme4)
+library(multcomp)
+
+# ==== Population name mapping ====
+name.df <- c(
+  "C13_d028_Term"    = "28 dpi: Tex-Term",
+  "C13_d028_KLR"     = "28 dpi: Tex-KLR",
+  "C13_d028_Int"     = "28 dpi: Tex-Int",
+  "C13_d028_62Lneg"  = "28 dpi: Tex-Prog",
+  "C13_d028_62Lpos"  = "28 dpi: Tex-Prog CD62L+",
+  "C13_d167_KLR"     = "100+ dpi: cTem_2",
+  "C13_d167_Int"     = "100+ dpi: cTem_1",
+  "C13_d167_62Lneg"  = "100+ dpi: Tex-Prog",
+  "C13_d167_62Lpos"  = "100+ dpi: cTcm",
+  "Arm_d167_Teff"    = "Arm: aTem",
+  "Arm_d167_62Lpos"  = "Arm: aTcm"
+) %>%
+  data.frame(newnames = ., sample = names(.), row.names = NULL)
+
+# ==== Build long-format peak-level dataframe with cluster + sample annotation ====
+all.peaks.df <- data.frame(name = topvarpeaks, assay(vst)[topvarpeaks, ]) %>%
+  dplyr::mutate(
+    name    = rownames(.),
+    cluster = kmeans.cluster$cluster
+  ) %>%
+  tidyr::pivot_longer(cols = -c(name, cluster), names_to = "sample") %>%
+  tidyr::separate(sample, into = c("sample_id", "LCMV", "Day", "Sort", "seq_sample", "seq_lane")) %>%
+  dplyr::mutate(
+    Rep    = substr(sample_id, 4, 4),
+    sample = paste(LCMV, Day, Sort, sep = "_")
+  ) %>%
+  merge(name.df)
+
+# ==== Build summary df + subject ID for pairing ====
+summary.df <- all.peaks.df %>%
+  dplyr::group_by(newnames, Rep, cluster) %>%
+  dplyr::summarise(value = median(value), .groups = "drop") %>%
+  dplyr::rename(group = newnames) %>%
+  dplyr::mutate(
+    timepoint = str_extract(group, "^[^:]+"),
+    mouse_id  = paste(timepoint, Rep, sep = "_")
+  )
+
+# ==== Stats: linear mixed model + Dunnett contrasts per cluster ====
+# Linear mixed-effects models (random intercept per mouse to account for paired
+# sorted populations) with Dunnett's post-hoc test comparing each population to
+# 100+ dpi cTcm; *p < 0.05, **p < 0.01, ***p < 0.001.
+ref_group <- "100+ dpi: cTcm"
+
+stats.df <- summary.df %>%
+  dplyr::group_by(cluster) %>%
+  dplyr::group_modify(~ {
+    df <- droplevels(.x)
+    df$group <- relevel(factor(df$group), ref = ref_group)
+
+    mod  <- lmer(value ~ group + (1 | mouse_id), data = df)
+    sing <- isSingular(mod)
+    s    <- summary(glht(mod, linfct = mcp(group = "Dunnett")))
+
+    tibble(
+      comparison   = names(s$test$coefficients),
+      group        = str_remove(comparison, fixed(paste0(" - ", ref_group))),
+      estimate     = s$test$coefficients,
+      std.error    = s$test$sigma,
+      statistic    = s$test$tstat,
+      p.adj        = s$test$pvalues,
+      singular_fit = sing
+    )
+  }) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(stars = dplyr::case_when(
+    p.adj < 0.001 ~ "***",
+    p.adj < 0.01  ~ "**",
+    p.adj < 0.05  ~ "*",
+    TRUE          ~ "ns"
+  )) %>%
+  dplyr::arrange(cluster, p.adj)
+
+stats.df
+
+# ==== Set plotting order based on reference figure ====
+group_order <- c(
+  "28 dpi: Tex-Term",
+  "28 dpi: Tex-Prog",
+  "28 dpi: Tex-Int",
+  "28 dpi: Tex-KLR",
+  "28 dpi: Tex-Prog CD62L+",
+  "100+ dpi: Tex-Prog",
+  "100+ dpi: cTem_1",
+  "100+ dpi: cTem_2",
+  "Arm: aTem",
+  "100+ dpi: cTcm",
+  "Arm: aTcm"
+)
+
+summary.df <- summary.df %>%
+  dplyr::mutate(group = factor(group, levels = group_order))
+
+stats.df <- stats.df %>%
+  dplyr::mutate(group = factor(group, levels = group_order))
+
+# ==== Plot: mean +/- SEM bars, with individual points and significance stars ====
+group_summary.df <- summary.df %>%
+  dplyr::group_by(group, cluster) %>%
+  dplyr::summarise(
+    mean_val = mean(value),
+    sem      = sd(value) / sqrt(n()),
+    .groups  = "drop"
+  )
+
+star_pos.df <- summary.df %>%
+  dplyr::group_by(cluster, group) %>%
+  dplyr::summarise(y_pos = mean(value) + sd(value), .groups = "drop")
+
+stats.df <- stats.df %>%
+  dplyr::left_join(star_pos.df, by = c("cluster", "group"))
+
+
+p <- summary.df %>%
+  ggplot(aes(x = group, y = value)) +
+  geom_crossbar(
+    data = group_summary.df,
+    aes(y = mean_val, ymin = mean_val, ymax = mean_val),
+    width = 0.4, size  = .4
+  ) +
+  geom_errorbar(
+    data = group_summary.df,
+    aes(y = mean_val, ymin = mean_val - sem, ymax = mean_val + sem),
+    width = 0.2
+  ) +
+  geom_jitter(aes(color = group), show.legend = FALSE, size = 2, width = 0.1) +
+  facet_wrap(~cluster, scales = "free", ncol = 4) +
+  geom_text(data = stats.df, aes(x = group, y = y_pos + 0.1, label = stars)) + 
+  plot.theme + rotate_x_text(45) + 
+  scale_color_manual(values = my.pal) + 
+  labs(x = element_blank(), y = "Normalized Accessibility")
+
+p
+
+
+```
+
+# comparison of our data to abdel-hakeem dataset ==> find overlapping peaks
+```{r}
+# create granges object for all peaks in our dataset
+my.peaks.df <- vst@rowRanges %>%
+    annotatePeak(tssRegion=c(-3000, 3000),
+                         TxDb=TxDb.Mmusculus.UCSC.mm10.knownGene, annoDb="org.Mm.eg.db", verbose = F) %>% 
+      as.data.frame() 
+
+my.peaks.gr <-  GRanges(seqnames = Rle(my.peaks.df$seqnames),
+         ranges = IRanges(start = my.peaks.df$start, end = my.peaks.df$end),
+         strand = Rle(my.peaks.df$strand)
+        )
+
+# Directory containing BED files + list BED files
+bed_dir <- "~/Experiments/CR76_bATACseq_Cl13andArmMem/rawdata/hakeem_bedfiles/"
+
+bed_files <- list.files(bed_dir, pattern = "\\.bed$", full.names = TRUE)
+
+# Read each BED file into a GRanges object and store in a list
+hakeem.peaks.gr <- lapply(bed_files, function(file) {
+    gr <- import(file, format = "BED")
+    return(gr)
+})
+
+# Combine GRanges objects into a GRangesList & list
+hakeem.peaks.gr <- GRangesList(hakeem.peaks.gr)
+
+# find overlaps with our dataset
+granges_list_overlaps <- lapply(hakeem.peaks.gr, function(gr){
+  overlaps <- findOverlaps(my.peaks.gr, gr)
+  gr2 <- my.peaks.gr[queryHits(overlaps)]
+  return(gr2)
+})
+
+granges_list_overlaps <- GRangesList(granges_list_overlaps)
+names(granges_list_overlaps) <- c("C1_Rec", "C2_Scarred", "C3_Tex", "C4_Mem/Rec", "C5_Mem")
+
+
+```
+
+# heatmap of scarred peaks (C2)
+```{r}
+# look specifically at scarred peaks 
+scarred.peaks <- granges_list_overlaps$C2_Scarred %>% 
+  as.data.frame() %>% left_join(my.peaks.df %>% dplyr::select(seqnames, start, end, width, strand, name)) %>% 
+  group_by(name) %>% filter(n() == 1)
+
+# annotate scarred peaks
+scarred.peaks.gr <- GRanges(seqnames = Rle(scarred.peaks$seqnames),
+         ranges = IRanges(start = scarred.peaks$start, end = scarred.peaks$end),
+         strand = Rle(scarred.peaks$strand))
+
+scarred.peaks.annot <- scarred.peaks.gr %>%
+  annotatePeak(tssRegion=c(-3000, 3000),
+                         TxDb=TxDb.Mmusculus.UCSC.mm10.knownGene, annoDb="org.Mm.eg.db", verbose = F) %>% as.data.frame() %>%
+  merge(scarred.peaks)
+
+# select peaks from vst object to get accessibility
+ocr_persample_scarred <- assay(vst)[scarred.peaks$name,] %>% as.data.frame() %>% rownames_to_column("peak") %>%
+  pivot_longer(cols =-peak) %>%
+  separate(name, into = c("remove1", "lcmv", "dpi", "sort", "remove2", "remove3")) %>%
+  dplyr::select(sort, dpi, peak, value, lcmv) %>%
+  group_by(sort, peak, dpi, lcmv) %>% dplyr::summarize(value = median(value)) %>%
+  mutate(group = paste(lcmv, dpi, sort, sep = "_"))  %>% ungroup %>% dplyr::select(-c(sort, dpi,lcmv)) %>%
+  pivot_wider(names_from = group, values_from = value) %>%
+  column_to_rownames("peak")
+
+
+colnames(ocr_persample_scarred) <- c("28 dpi: Tex-Prog", "100+ dpi: Tex-Prog", "28 dpi: Tex-Prog CD62L+",  "Arm: aTcm",  "100+ dpi: cTcm", "28 dpi: Tex-Int",  "100+ dpi: cTem_2", 
+                                    "28 dpi: Tex-KLR", "100+ dpi: cTem_1",  "Arm: aTem",  "28 dpi: Tex-Term" 
+  
+)
+
+
+# calculate z-score and cut off at 2 
+ocr_persample_zscore_scarred <- ocr_persample_scarred %>% as.matrix() %>% ArchR:::.rowZscores()
+
+ocr_persample_zscore_scarred[ocr_persample_zscore_scarred > 2] <- 2
+ocr_persample_zscore_scarred[ocr_persample_zscore_scarred < -2] <- -2
+
+# determine peaks more accessible in given samples
+scarred.peaks.annot.zscore <- ocr_persample_zscore_scarred %>% as.data.frame() %>% rownames_to_column("name") %>% left_join(scarred.peaks.annot)
+
+# heatmap annotations
+avg.acc.annot <- rowAnnotation(`Log2 Accessibility` = anno_density(ocr_persample_scarred %>% log2, width = unit(2, "cm")))
+subset.annot <- rowAnnotation(` ` = colnames(ocr_persample_zscore_scarred), col = list(` ` = my.pal), show_legend = F)
+
+gene.annot.df <- data.frame(name = rownames(ocr_persample_zscore_scarred)) %>% 
+  left_join(scarred.peaks.annot) %>% 
+  mutate(region_name = ifelse(grepl("-", distanceToTSS), paste(SYMBOL, distanceToTSS), paste(SYMBOL, distanceToTSS, sep = " +")))
+annot.positions <- which(gene.annot.df$SYMBOL %in% c("Tox2", "Pdcd1", "Batf", "Cd101", "Jak3", "Lck", "Stat3"))
+annot.peak <- gene.annot.df[annot.positions,]$region_name
+gene.annot <-  columnAnnotation(foo = anno_mark(at = annot.positions, labels = annot.peak, side = "bottom"))
+
+# plot heatmap
+hm <- ocr_persample_zscore_scarred %>% t %>%
+  Heatmap(show_column_names = F, show_column_dend = F, show_row_dend = T, row_names_side = "left", cluster_rows = T, row_dend_side = "right", row_dend_width = unit(0.2, "cm"),
+          column_title = "Abdel-Hakeem et al: Scarred Regions (n=590)",
+          col = brewer.pal(9, 'RdYlBu') %>% rev, name = "accessibility", 
+          border = T, 
+          width = unit(14, "cm"), height = unit(5, "cm"), 
+          left_annotation = subset.annot, bottom_annotation = gene.annot
+  )
+
+hm
+
+
+```
+# plot out accessibility of scarred peaks (per mouse)
+```{r}
+# ==== Redefine scarred peaks for reproducibility ====
+scarred.peaks <- granges_list_overlaps$C2_Scarred %>% 
+  as.data.frame() %>% 
+  left_join(my.peaks.df %>% dplyr::select(seqnames, start, end, width, strand, name)) %>% 
+  group_by(name) %>% 
+  filter(n() == 1)
+
+# ==== Build long-format peak-level dataframe with cluster + sample annotation ====
+# using scarred.peaks$name instead of topvarpeaks, single "cluster" label
+all.peaks.df <- data.frame(name = scarred.peaks$name, assay(vst)[scarred.peaks$name, ]) %>%
+  dplyr::mutate(
+    name    = rownames(.),
+    cluster = "C2: Scarred"
+  ) %>%
+  tidyr::pivot_longer(cols = -c(name, cluster), names_to = "sample") %>%
+  tidyr::separate(sample, into = c("sample_id", "LCMV", "Day", "Sort", "seq_sample", "seq_lane")) %>%
+  dplyr::mutate(
+    Rep    = substr(sample_id, 4, 4),
+    sample = paste(LCMV, Day, Sort, sep = "_")
+  ) %>%
+  merge(name.df)
+
+# ==== Build summary df + subject ID for pairing ====
+summary.df <- all.peaks.df %>%
+  dplyr::group_by(newnames, Rep, cluster) %>%
+  dplyr::summarise(value = median(value), .groups = "drop") %>%
+  dplyr::rename(group = newnames) %>%
+  dplyr::mutate(
+    timepoint = str_extract(group, "^[^:]+"),
+    mouse_id  = paste(timepoint, Rep, sep = "_")
+  )
+
+# ==== Stats: linear mixed model + Dunnett contrasts ====
+ref_group <- "100+ dpi: cTcm"
+
+stats.df <- summary.df %>%
+  dplyr::group_by(cluster) %>%
+  dplyr::group_modify(~ {
+    df <- droplevels(.x)
+    df$group <- relevel(factor(df$group), ref = ref_group)
+
+    mod  <- lmer(value ~ group + (1 | mouse_id), data = df)
+    sing <- isSingular(mod)
+    s    <- summary(glht(mod, linfct = mcp(group = "Dunnett")))
+
+    tibble(
+      comparison   = names(s$test$coefficients),
+      group        = str_remove(comparison, fixed(paste0(" - ", ref_group))),
+      estimate     = s$test$coefficients,
+      std.error    = s$test$sigma,
+      statistic    = s$test$tstat,
+      p.adj        = s$test$pvalues,
+      singular_fit = sing
+    )
+  }) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(stars = dplyr::case_when(
+    p.adj < 0.001 ~ "***",
+    p.adj < 0.01  ~ "**",
+    p.adj < 0.05  ~ "*",
+    TRUE          ~ "ns"
+  )) %>%
+  dplyr::arrange(cluster, p.adj)
+
+stats.df
+
+# ==== Set plotting order based on reference figure ====
+group_order <- c(
+  "28 dpi: Tex-Term",
+  "28 dpi: Tex-Prog",
+  "28 dpi: Tex-Int",
+  "28 dpi: Tex-KLR",
+  "28 dpi: Tex-Prog CD62L+",
+  "100+ dpi: Tex-Prog",
+  "100+ dpi: cTem_1",
+  "100+ dpi: cTem_2",
+  "Arm: aTem",
+  "100+ dpi: cTcm",
+  "Arm: aTcm"
+)
+
+summary.df <- summary.df %>%
+  dplyr::mutate(group = factor(group, levels = group_order))
+
+stats.df <- stats.df %>%
+  dplyr::mutate(group = factor(group, levels = group_order))
+
+# ==== Plot: mean +/- SEM bars, with individual points and significance stars ====
+group_summary.df <- summary.df %>%
+  dplyr::group_by(group, cluster) %>%
+  dplyr::summarise(
+    mean_val = mean(value),
+    sem      = sd(value) / sqrt(n()),
+    .groups  = "drop"
+  )
+
+star_pos.df <- summary.df %>%
+  dplyr::group_by(cluster, group) %>%
+  dplyr::summarise(y_pos = mean(value) + sd(value), .groups = "drop")
+
+stats.df <- stats.df %>%
+  dplyr::left_join(star_pos.df, by = c("cluster", "group"))
+
+p <- summary.df %>%
+  ggplot(aes(x = group, y = value)) +
+  geom_crossbar(
+    data = group_summary.df,
+    aes(y = mean_val, ymin = mean_val, ymax = mean_val),
+    width = 0.4, size  = .4
+  ) +
+  geom_errorbar(
+    data = group_summary.df,
+    aes(y = mean_val, ymin = mean_val - sem, ymax = mean_val + sem),
+    width = 0.2
+  ) +
+  geom_jitter(aes(color = group), show.legend = FALSE, size = 1.3, width = 0.1) +
+  facet_wrap(~cluster, scales = "free", ncol = 4) +
+  geom_text(data = stats.df, aes(x = group, y = y_pos + 0.1, label = stars)) + 
+  plot.theme + rotate_x_text(45) + 
+  scale_color_manual(values = my.pal) + 
+  labs(x = element_blank(), y = "Normalized Accessibility")
+
+p
+```
+
+# find DAR of cTcm vs other subsets 
+```{r}
+# generate function to test DAR vs one group ================
+get_dar_vs_reference <- function(dds,
+                                  dsa,
+                                  reference_group = "100+ dpi: cTcm",
+                                  FDR_cutoff = 0.01,
+                                  log2FC_cutoff = 1,
+                                  tss_region = c(-3000, 3000),
+                                  txdb = TxDb.Mmusculus.UCSC.mm10.knownGene,
+                                  annoDb = "org.Mm.eg.db",
+                                  out_dir = ".") {
+
+  clean_name <- function(x) {
+    x <- gsub("[^A-Za-z0-9]+", "_", x)
+    x <- gsub("^_|_$", "", x)
+    x
+  }
+
+  groups <- unique(dsa@sampleAnnot$sampleGroup)
+  groups <- groups[groups != reference_group]
+
+  for (x in groups) {
+
+    gr <- getDiffPeaks(
+      dds = dds,
+      dsa = dsa,
+      group_name = "sampleGroup",
+      group1 = x,
+      group2 = reference_group,
+      FDR_cutoff = 1
+    )
+    gr@elementMetadata$group <- x
+
+    orig_cols <- colnames(as.data.frame(gr))
+
+    anno_df <- annotatePeak(
+      gr,
+      tssRegion = tss_region,
+      TxDb = txdb,
+      annoDb = annoDb,
+      verbose = FALSE
+    ) %>% as.data.frame()
+
+    df_all <- anno_df %>%
+      dplyr::select(dplyr::all_of(orig_cols), SYMBOL, geneId, distanceToTSS)
+
+    df_dar <- df_all[
+      df_all$padj < FDR_cutoff & abs(df_all$log2FoldChange) >= log2FC_cutoff, ,
+      drop = FALSE
+    ]
+
+    tag <- paste0(clean_name(x), "_vs_", clean_name(reference_group))
+
+    write.csv(df_all, file.path(out_dir, paste0("all_", tag, ".csv")), row.names = FALSE)
+    write.csv(df_dar, file.path(out_dir, paste0("DAR_", tag, ".csv")), row.names = FALSE)
+
+    message("Wrote: ", tag, " (", nrow(df_dar), " DAR / ", nrow(df_all), " total)")
+  }
+
+  invisible(NULL)
+}
+
+# find markers:
+get_dar_vs_reference(dds, 
+                     dsa, 
+                     reference_group = "100+ dpi: cTcm",
+                     out_dir = file.path(outs, "DAR_vs_cTcm"))
+```
+
+
+# plot volcanoes: cTcm versus other
+```{r}
+# --- build the four DAR/direction/sig data frames --------------------------
+cTcm_vs_Tpex <- read.csv(file.path(outs, "DAR_vs_cTcm", "all_100_dpi_Tex_Prog_vs_100_dpi_cTcm.csv")) %>%
+   dplyr::mutate(
+     direction = ifelse(log2FoldChange < 0, "100+ dpi: cTcm", "100+ dpi: Tex-Prog"),
+     sig = ifelse(padj < 0.01 & abs(log2FoldChange) >= 1, direction, "ns")
+   )
+cTcm_vs_cTem1 <- read.csv(file.path(outs, "DAR_vs_cTcm", "all_100_dpi_cTem_1_vs_100_dpi_cTcm.csv")) %>%
+   dplyr::mutate(
+     direction = ifelse(log2FoldChange < 0, "100+ dpi: cTcm", "100+ dpi: cTem_1"),
+     sig = ifelse(padj < 0.01 & abs(log2FoldChange) >= 1, direction, "ns")
+   )
+cTcm_vs_cTem2 <- read.csv(file.path(outs, "DAR_vs_cTcm", "all_100_dpi_cTem_2_vs_100_dpi_cTcm.csv")) %>%
+   dplyr::mutate(
+     direction = ifelse(log2FoldChange < 0, "100+ dpi: cTcm", "100+ dpi: cTem_2"),
+     sig = ifelse(padj < 0.01 & abs(log2FoldChange) >= 1, direction, "ns")
+   )
+cTcm_vs_aTcm <- read.csv(file.path(outs, "DAR_vs_cTcm", "all_Arm_aTcm_vs_100_dpi_cTcm.csv")) %>%
+   dplyr::mutate(
+     direction = ifelse(log2FoldChange < 0, "100+ dpi: cTcm", "Arm: aTcm"),
+     sig = ifelse(padj < 0.01 & abs(log2FoldChange) >= 1, direction, "ns")
+   )
+
+# --- gene count bar plot, per comparison ------------------------------------
+make_gene_count_plot <- function(dar.plot, plot_title = NULL) {
+  dar.plot %>%
+    dplyr::filter(sig != "ns") %>%
+    dplyr::count(sig, SYMBOL) %>%
+    dplyr::arrange(-n) %>%
+    dplyr::group_by(sig) %>%
+    slice_max(order_by = n, n = 100, with_ties = FALSE) %>%
+    ggplot(aes(x = n, y = fct_reorder(SYMBOL, n))) +
+    geom_col() +
+    facet_wrap(~ sig, scales = "free")
+}
+make_gene_count_plot(cTcm_vs_Tpex,  "cTcm vs Tex-Prog")
+make_gene_count_plot(cTcm_vs_cTem1, "cTcm vs cTem_1")
+make_gene_count_plot(cTcm_vs_cTem2, "cTcm vs cTem_2")
+make_gene_count_plot(cTcm_vs_aTcm, "cTcm vs aTcm")
+
+# --- volcano plot, per comparison --------------------------------------------
+make_volcano_plot <- function(dar.plot) {
+  darCounts <- dar.plot %>% dplyr::count(sig)
+  dar.plot %>%
+    ggplot(aes(x = log2FoldChange, y = -log10(padj))) +
+    geom_point_rast(aes(color = sig), size = 0.5, raster.dpi = 300) +
+    annotate("text",
+             x = -Inf, y = Inf,
+             label = paste(paste0(darCounts$sig, ": n = ", darCounts$n), collapse = "\n"),
+             hjust = -0.1, vjust = 1.2, size = 3) +
+    plot.theme.box +
+    labs(x = "Log2 Fold-Change", y = "-Log10 P Value") +
+    scale_color_manual(values = my.pal, name = element_blank()) +
+    force_panelsizes(rows = unit(3, "in"), cols = unit(3.5, "in"))
+}
+make_volcano_plot(cTcm_vs_Tpex)
+make_volcano_plot(cTcm_vs_cTem1)
+make_volcano_plot(cTcm_vs_cTem2)
+make_volcano_plot(cTcm_vs_aTcm)
+```
+
+
+# DAR function to find DAR from select groups of cells
+```{r}
+#  ================ function to get DAR ================
+
+get_pairwise_dar <- function(dds,
+                              dsa,
+                              groups,
+                              FDR_cutoff = 0.01,
+                              log2FC_cutoff = 1,
+                              tss_region = c(-3000, 3000),
+                              txdb = TxDb.Mmusculus.UCSC.mm10.knownGene,
+                              annoDb = "org.Mm.eg.db",
+                              out_dir = ".") {
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  clean_name <- function(x) {
+    x <- gsub("[^A-Za-z0-9]+", "_", x)
+    x <- gsub("^_|_$", "", x)
+    x
+  }
+  pairs <- combn(groups, 2, simplify = FALSE)
+  for (pair in pairs) {
+    group1 <- pair[1]
+    group2 <- pair[2]
+    # relevel so group2 becomes the reference for this specific comparison,
+    # then re-run DESeq() so resultsNames(dds_pair) includes this contrast
+    dds_pair <- dds
+    dds_pair$sampleGroup <- relevel(factor(dds_pair$sampleGroup), ref = group2)
+    dds_pair <- DESeq2::DESeq(dds_pair)
+
+    levels(dds_pair$sampleGroup)[1] %>% return()  # should now print group2, not cTcm
+    gr <- getDiffPeaks(
+      dds = dds_pair,
+      dsa = dsa,
+      group_name = "sampleGroup",
+      group1 = group1,
+      group2 = group2,
+      FDR_cutoff = 1
+    )
+    gr@elementMetadata$group1 <- group1
+    gr@elementMetadata$group2 <- group2
+    orig_cols <- colnames(as.data.frame(gr))
+    anno_df <- annotatePeak(
+      gr, tssRegion = tss_region, TxDb = txdb, annoDb = annoDb, verbose = FALSE
+    ) %>% as.data.frame()
+    df_all <- anno_df %>%
+      dplyr::select(dplyr::all_of(orig_cols), SYMBOL, geneId, distanceToTSS)
+
+    # sig: "NS" if not significant, otherwise which group the peak is up in
+    # (group2 is the releveled reference, so log2FC > 0 == up in group1)
+    df_all$sig <- with(
+      df_all,
+      ifelse(
+        is.na(padj) | padj >= FDR_cutoff | abs(log2FoldChange) < log2FC_cutoff,
+        "NS",
+        ifelse(log2FoldChange > 0, group1, group2)
+      )
+    )
+
+    df_dar <- df_all[
+      df_all$padj < FDR_cutoff & abs(df_all$log2FoldChange) >= log2FC_cutoff, ,
+      drop = FALSE
+    ]
+    tag <- paste0(clean_name(group1), "_vs_", clean_name(group2))
+    write.csv(df_all, file.path(out_dir, paste0("all_", tag, ".csv")), row.names = FALSE)
+    write.csv(df_dar, file.path(out_dir, paste0("DAR_", tag, ".csv")), row.names = FALSE)
+    message("Wrote: ", tag, " (", nrow(df_dar), " DAR / ", nrow(df_all), " total)")
+  }
+  invisible(NULL)
+}
+```
+
+# find DAR among CD62L+ cell subsets
+```{r}
+# =============================================================================
+# 0. Run DAR comparisons
+# =============================================================================
+groups <- c("Arm: aTcm", "100+ dpi: cTcm", "28 dpi: Tex-Prog CD62L+")  
+
+get_pairwise_dar(dds, dsa, 
+                 groups = groups, 
+                 out_dir = file.path(outs, "CD62L_pairwise_dar"))
+
+unique(dsa@sampleAnnot$sampleGroup)
+
+
+# plot out CD62L+ DAR
+
+# =============================================================================
+# 1. Read in the 3 pairwise DAR comparisons
+# =============================================================================
+dar_dir <- file.path(outs, "CD62L_pairwise_dar")
+comparisons <- list(
+  `Arm aTcm vs 100dpi cTcm`  = "DAR_Arm_aTcm_vs_100_dpi_cTcm.csv",
+  `Arm aTcm vs 28dpi CD62L+`  = "DAR_Arm_aTcm_vs_28_dpi_Tex_Prog_CD62L.csv",
+  `100dpi cTcm vs 28dpi CD62L+`  = "DAR_100_dpi_cTcm_vs_28_dpi_Tex_Prog_CD62L.csv"
+)
+dar_list <- lapply(comparisons, function(f) read.csv(file.path(dar_dir, f)))
+
+# =============================================================================
+# 2. Barplot: number of DAR per comparison, stacked by which group they're up in
+# =============================================================================
+# per-group counts (sig column has group1/group2 labels, no "NS" since these
+# are already-filtered DAR files)
+dar_counts_grouped <- dplyr::bind_rows(
+  lapply(names(dar_list), function(nm) {
+    dar_list[[nm]] %>%
+      dplyr::count(sig, name = "n") %>%
+      dplyr::mutate(comparison = nm)
+  })
+)
+
+# total DAR per comparison, for the end-of-bar label + ordering
+dar_totals <- dar_counts_grouped %>%
+  dplyr::group_by(comparison) %>%
+  dplyr::summarise(n_DAR = sum(n), .groups = "drop")
+
+ggplot(dar_counts_grouped, aes(x = comparison, y = n, fill = sig)) +
+  geom_col() +
+  geom_text(
+    data = dar_totals,
+    aes(x = fct_reorder(comparison, n_DAR), y = n_DAR, label = n_DAR),
+    inherit.aes = FALSE, hjust = -0.2, size = 4
+  ) +
+  scale_fill_manual(values = my.pal, name = NULL) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  coord_flip() +
+  labs(x = NULL, y = "Number of DAR") +
+  plot.theme
+
+ggsave(path = outs, filename = "CD62L_pairwise_DAR_counts.pdf", height = 3, width = 8)
+
+# =============================================================================
+# 3. Union of DAR peak names across all 3 comparisons
+# =============================================================================
+dar_union <- unique(unlist(lapply(dar_list, function(df) df$name)))
+length(dar_union)
+
+# =============================================================================
+# 4. Subset vst to samples in the 3 groups of interest + DAR peaks only
+# =============================================================================
+groups <- c("Arm: aTcm", "100+ dpi: cTcm", "28 dpi: Tex-Prog CD62L+")
+
+sample_idx <- which(dsa@sampleAnnot$sampleGroup %in% groups)
+
+# subset assay matrix: rows = peaks (matched by name/rowname), cols = samples in groups
+# assumes rownames(vst) correspond to the same peak 'name' identifiers used in DAR CSVs -
+# if rownames(vst) are different (e.g. numeric peak indices), swap in the correct ID column
+peak_idx <- which(rownames(assay(vst)) %in% dar_union)
+
+ocr_persample_zscore <- assay(vst)[peak_idx, sample_idx] %>% ArchR:::.rowZscores()
+
+# =============================================================================
+# 5. K-means clustering + heatmap
+# =============================================================================
+
+hm.df <- ocr_persample_zscore %>% as.data.frame()
+
+set.seed(123)
+kmeans.cluster <- kmeans(ocr_persample_zscore, centers = 2)
+kmeans.cluster$cluster[kmeans.cluster$cluster == "1"] <- "Tex-Prog"
+kmeans.cluster$cluster[kmeans.cluster$cluster == "2"] <- "Tcm"
+
+# annotation + column names use only the subset of samples (3 groups, replicates)
+sample_groups_subset <- dsa@sampleAnnot$sampleGroup[sample_idx]
+
+hm.annot <- columnAnnotation(
+  ` ` = sample_groups_subset,
+  col = list(` ` = my.pal),
+  show_legend = FALSE
+)
+
+# rename columns using sample metadata rather than hardcoding — pulls actual sample
+# names/replicate labels for just this 3-group subset in matching order
+colnames(hm.df) <- dsa@sampleAnnot$sampleName[sample_idx]
+
+hm <- hm.df %>% Heatmap(
+  name = "Z Score",
+  show_row_names = FALSE, show_column_names = TRUE,
+  row_title_rot = 0, row_gap = unit(0, "mm"), column_dend_height = unit(8, "mm"),
+  cluster_columns = F, cluster_rows = F,
+  show_row_dend = F, show_column_dend = F,
+  col = brewer.pal(9, 'RdYlBu') %>% rev,
+  row_split = kmeans.cluster$cluster,
+  border = TRUE,
+  width = unit(4, "cm"), height = unit(6, "cm"),
+  top_annotation = hm.annot, use_raster = TRUE, raster_quality = 10,
+)
+
+hm
+
+# =============================================================================
+# 6. Count genes per k means cluster
+# =============================================================================
+annotated_peaks <- vst@rowRanges %>%
+    annotatePeak(tssRegion=c(-3000, 3000),
+                         TxDb=TxDb.Mmusculus.UCSC.mm10.knownGene, annoDb="org.Mm.eg.db", verbose = F) %>% 
+      as.data.frame() 
+    # filter for only peaks that are plotted and put in same order
+    annotated_peaks <- annotated_peaks %>% filter(name %in% rownames(hm.df)) %>%
+      mutate(name = factor(name, levels = rownames(hm.df))) %>%
+      arrange(name)
+    
+top.peaks <- cbind(annotated_peaks, cluster = kmeans.cluster$cluster) %>% dplyr::count(SYMBOL,  cluster) 
+
+top.peaks%>%
+  group_by(cluster) %>% slice_max(order_by = n, n = 50, with_ties = F) %>%
+  ggplot(aes(y = fct_reorder(SYMBOL, n), x = n)) + geom_col() + facet_wrap(~cluster, scales = "free", ncol = 6)
+
+```
+# find DAR among CX3CR1+ cell subsets
+```{r}
+# =============================================================================
+# 0. Setup: full group names (must match dsa@sampleAnnot$sampleGroup exactly)
+#    mapped to short celltype names used for annotation/dataframes
+# =============================================================================
+group_map <- c(
+  "100+ dpi: cTem_1" = "cTem1",
+  "100+ dpi: cTem_2" = "cTem2",
+  "28 dpi: Tex-Int"  = "TexInt",
+  "28 dpi: Tex-KLR"  = "TexKLR",
+  "Arm: aTem"        = "aTem"
+)
+groups <- names(group_map)
+
+# helper: turn a full group name into the file-name-safe string used by
+# get_pairwise_dar/clean_name (matches prior pattern, e.g.
+# "100+ dpi: cTcm" -> "100_dpi_cTcm", "Arm: aTcm" -> "Arm_aTcm")
+clean_group_name <- function(x) {
+  x %>%
+    gsub("\\+", "", .) %>%
+    gsub(":", "", .) %>%
+    gsub("-", "_", .) %>%
+    gsub("\\s+", "_", .) %>%
+    gsub("_+", "_", .) %>%
+    sub("_$", "", .)
+}
+
+# =============================================================================
+# 1. Run DAR comparisons (all pairwise combos across the 5 groups)
+# =============================================================================
+get_pairwise_dar(dds, dsa,
+                  groups = groups,
+                  out_dir = file.path(outs, "Cx3cr1_pairwise_dar"))
+
+unique(dsa@sampleAnnot$sampleGroup)
+
+# =============================================================================
+# 2. Build comparisons list (10 pairwise combos) + read in DAR CSVs
+# =============================================================================
+dar_dir <- file.path(outs, "Cx3cr1_pairwise_dar")
+
+group_pairs <- combn(groups, 2, simplify = FALSE)
+
+comparisons <- setNames(
+  lapply(group_pairs, function(pair) {
+    paste0("DAR_", clean_group_name(pair[1]), "_vs_", clean_group_name(pair[2]), ".csv")
+  }),
+  sapply(group_pairs, function(pair) paste(group_map[pair[1]], "vs", group_map[pair[2]]))
+)
+
+dar_list <- lapply(comparisons, function(f) {
+  read.csv(file.path(dar_dir, f)) %>%
+    dplyr::mutate(sig = dplyr::recode(sig, !!!group_map))  # recode full names -> short celltype names
+})
+
+# =============================================================================
+# 3. Barplot: number of DAR per comparison, stacked by which group they're up in
+# =============================================================================
+dar_counts_grouped <- dplyr::bind_rows(
+  lapply(names(dar_list), function(nm) {
+    dar_list[[nm]] %>%
+      dplyr::count(sig, name = "n") %>%
+      dplyr::mutate(comparison = nm)
+  })
+)
+
+dar_totals <- dar_counts_grouped %>%
+  dplyr::group_by(comparison) %>%
+  dplyr::summarise(n_DAR = sum(n), .groups = "drop")
+
+dar_totals
+
+ggplot(dar_counts_grouped, aes(x = comparison, y = n, fill = sig)) +
+  geom_col() +
+  geom_text(
+    data = dar_totals,
+    aes(x = fct_reorder(comparison, n_DAR), y = n_DAR, label = n_DAR),
+    inherit.aes = FALSE, hjust = -0.2, size = 4
+  ) +
+  scale_fill_manual(values = my.pal, name = NULL) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +
+  coord_flip() +
+  labs(x = NULL, y = "Number of DAR") +
+  plot.theme
+
+ggsave(path = outs, filename = "Cx3cr1_pairwise_DAR_counts.pdf", height = 3.5, width = 6)
+
+# =============================================================================
+# 4. Union of DAR peak names across all comparisons
+# =============================================================================
+dar_union <- unique(unlist(lapply(dar_list, function(df) df$name)))
+length(dar_union)
+
+# =============================================================================
+# 5. Subset vst to samples in the 5 groups of interest + DAR peaks only
+# =============================================================================
+sample_idx <- which(dsa@sampleAnnot$sampleGroup %in% groups)
+
+# assumes rownames(vst) correspond to the same peak 'name' identifiers used in DAR CSVs -
+# if rownames(vst) are different (e.g. numeric peak indices), swap in the correct ID column
+peak_idx <- which(rownames(assay(vst)) %in% dar_union)
+
+ocr_persample_zscore <- assay(vst)[peak_idx, sample_idx] %>% ArchR:::.rowZscores()
+
+# =============================================================================
+# 6. K-means clustering + heatmap
+# =============================================================================
+hm.df <- ocr_persample_zscore %>% as.data.frame()
+
+n_clusters <- 3
+set.seed(123)
+kmeans.cluster <- kmeans(ocr_persample_zscore, centers = n_clusters)
+kmeans.cluster$cluster <- paste0("Cluster ", kmeans.cluster$cluster)
+
+# annotation + column names use only the subset of samples (5 groups, replicates),
+# recoded to short celltype names
+sample_groups_subset <- dplyr::recode(dsa@sampleAnnot$sampleGroup[sample_idx], !!!group_map)
+
+hm.annot <- columnAnnotation(
+  ` ` = sample_groups_subset,
+  col = list(` ` = my.pal),
+  show_legend = FALSE
+)
+
+colnames(hm.df) <- dsa@sampleAnnot$sampleName[sample_idx]
+
+hm <- hm.df %>% Heatmap(
+  name = "Z Score",
+  show_row_names = FALSE, show_column_names = TRUE,
+  row_title_rot = 0, row_gap = unit(0, "mm"), column_dend_height = unit(8, "mm"),
+  cluster_columns = F, cluster_rows = F,
+  show_row_dend = F, show_column_dend = F,
+  col = brewer.pal(9, 'RdYlBu') %>% rev,
+  row_split = kmeans.cluster$cluster,
+  border = TRUE,
+  width = unit(6, "cm"), height = unit(6, "cm"),
+  top_annotation = hm.annot,
+  use_raster = TRUE, raster_quality = 10,
+)
+
+hm
+
+# =============================================================================
+# 7. Count genes per k-means cluster
+# =============================================================================
+annotated_peaks <- vst@rowRanges %>%
+  annotatePeak(tssRegion = c(-3000, 3000),
+               TxDb = TxDb.Mmusculus.UCSC.mm10.knownGene, annoDb = "org.Mm.eg.db", verbose = F) %>%
+  as.data.frame()
+
+annotated_peaks <- annotated_peaks %>%
+  filter(name %in% rownames(hm.df)) %>%
+  mutate(name = factor(name, levels = rownames(hm.df))) %>%
+  arrange(name)
+
+top.peaks <- cbind(annotated_peaks, cluster = kmeans.cluster$cluster) %>%
+  dplyr::count(SYMBOL, cluster)
+
+top.peaks %>%
+  group_by(cluster) %>%
+  slice_max(order_by = n, n = 50, with_ties = F) %>%
+  ggplot(aes(y = fct_reorder(SYMBOL, n), x = n)) +
+  geom_col() +
+  facet_wrap(~cluster, scales = "free", ncol = 6)
+
+
+temp <- top.peaks %>%
+  group_by(cluster) 
+```
+
+
+
+
+# calculate chromVAR motif deviation
+```{r}
+# --- 1. peak coordinates, matched to full count matrix -----------------------
+peak_coords <- getCoord(dsa, 'peaks')
+stopifnot(all(rownames(counts(dds)) == peak_coords@elementMetadata$name))
+
+# --- 2. build se from ALL samples ---------------------------------------------
+se <- SummarizedExperiment(
+  assays    = list(counts = counts(dds)),
+  rowRanges = peak_coords,
+  colData   = dsa@sampleAnnot
+)
+
+# drop any peaks with zero counts across the full dataset (still possible, just less likely)
+nonzero_peaks <- rowSums(assay(se)) > 0
+message("Dropping ", sum(!nonzero_peaks), " all-zero peaks")
+se <- se[nonzero_peaks, ]
+
+# --- 3. GC bias, motif matches, background peaks, deviations -----------------
+se <- addGCBias(se, genome = BSgenome.Mmusculus.UCSC.mm10)
+motif_matches <- matchMotifs(mouse_pwms_v2, se, genome = BSgenome.Mmusculus.UCSC.mm10)
+bg_peaks <- getBackgroundPeaks(se)
+dev_obj <- computeDeviations(object = se, annotations = motif_matches, background_peaks = bg_peaks)
+
+dev_obj
+```
+
+# plot motif deviation from chromvar - heatmap
+```{r}
+z_scores_full <- deviationScores(dev_obj)
+
+# --- find motif rownames matching genes of interest --------------------------
+genes_of_interest <- c("Tox", "Tcf7", "Tbx21")
+
+motif_names <- rownames(z_scores_full)
+highlight_idx <- lapply(genes_of_interest, function(g) grep(paste0("_", g, "_|_", g, "$"), motif_names, ignore.case = TRUE))
+names(highlight_idx) <- genes_of_interest
+highlight_idx  # sanity check - confirm each gene matched exactly one motif row
+
+label_rows <- unlist(highlight_idx)
+label_text <- rep(names(highlight_idx), lengths(highlight_idx))
+
+# --- minimal heatmap -----------------------------------------------------------
+ha <- rowAnnotation(
+  label = anno_mark(at = label_rows, labels = label_text)
+)
+
+Heatmap(
+  z_scores_full,
+  name = "Motif\ndeviation z",
+  show_row_names = FALSE,
+  show_column_names = TRUE,
+  cluster_rows = TRUE,
+  cluster_columns = TRUE,
+  right_annotation = ha,
+  col = brewer.pal(9, "RdBu")
+)
+```
+# pairwise chromvar comparisons (CD62L+ subsets)
+```{r}
+library(limma)
+library(stringr)
+library(ggrepel)
+
+
+# --- 1) differential motif function ---------------------------------------------
+run_motif_diff <- function(dev_obj, z_scores_full, group1, group2,
+                            padj_cutoff = 0.05, log2FC_cutoff = 0.25) {
+  # group1/group2: full sampleGroup label strings
+  # positive logFC = higher deviation z-score in group1 relative to group2
+  idx <- which(colData(dev_obj)$sampleGroup %in% c(group1, group2))
+  z_df <- z_scores_full[, idx] %>% as.data.frame()
+  sample_groups <- colData(dev_obj)$sampleGroup[idx]
+
+  design <- model.matrix(~ factor(sample_groups, levels = c(group2, group1)))
+  colnames(design) <- c("Intercept", "group1_vs_group2")
+  fit <- lmFit(z_df, design)
+  fit <- eBayes(fit)
+  topTable(fit, coef = "group1_vs_group2", number = Inf) %>%
+    as.data.frame() %>%
+    tibble::rownames_to_column("motif") %>%
+    dplyr::mutate(
+      direction = ifelse(logFC > 0, group1, group2),
+      sig = ifelse(adj.P.Val < padj_cutoff & abs(logFC) > log2FC_cutoff, direction, "ns")
+    ) %>%
+    dplyr::arrange(P.Value)
+}
+
+# --- 2) cTcm vs Tpex ---------------------------------------------------------
+motif_cTcm_vs_Tpex <- run_motif_diff(
+  dev_obj = dev_obj,
+  z_scores_full = z_scores_full,
+  group1 = "100+ dpi: cTcm",
+  group2 = "28 dpi: Tex-Prog CD62L+"
+)
+head(motif_cTcm_vs_Tpex)
+table(motif_cTcm_vs_Tpex$sig)
+
+# --- 3) cTcm vs aTcm ---------------------------------------------------------
+motif_cTcm_vs_aTcm <- run_motif_diff(
+  dev_obj = dev_obj,
+  z_scores_full = z_scores_full,
+  group1 = "100+ dpi: cTcm",
+  group2 = "Arm: aTcm"
+)
+head(motif_cTcm_vs_aTcm)
+table(motif_cTcm_vs_aTcm$sig)
+
+motif_cTcm_vs_Tpex
+motif_cTcm_vs_aTcm
+
+
+
+# --- cTcm vs Tpex plotting df ---------------------------------------------------
+motifs_to_label <- c("Runx1", "Runx3", "Fos", "Smarcc1", "Nfatc3", "Junb", "Nfatc2", "Batf", "Stat1", "Stat3")
+plot_df_cTcm_vs_Tpex <- make_motif_plot_df(motif_cTcm_vs_Tpex, motifs_to_label)
+
+plot_df_cTcm_vs_Tpex
+
+p_cTcm_vs_Tpex <- ggplot(plot_df_cTcm_vs_Tpex,
+                          aes(x = tf_rank, y = logFC, color = sig, size = neglog10p)) +
+  geom_point(alpha = 1) +
+  ggrepel::geom_text_repel(
+    aes(label = label_tf),
+    color = "black", na.rm = TRUE, size = 4, max.overlaps = Inf,
+    box.padding = 0.5
+  ) +
+  scale_color_manual(values = my.pal, name = NULL, na.value = 'grey70') +
+  shared_scales +
+  labs(x = "TF Rank", y = "Log2 FC (motif deviation)", title = "28 dpi: Tex-Prog CD62L+ vs 100dpi: cTcm") +
+  plot.theme +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.05)))
+
+
+# --- cTcm vs aTcm plotting df ---------------------------------------------------
+motifs_to_label <- c("NONE")
+plot_df_cTcm_vs_aTcm <- make_motif_plot_df(motif_cTcm_vs_aTcm, motifs_to_label)
+
+plot_df_cTcm_vs_aTcm
+
+p_cTcm_vs_aTcm <- ggplot(plot_df_cTcm_vs_aTcm,
+                          aes(x = tf_rank, y = logFC, color = sig, size = neglog10p)) +
+  geom_point(alpha = 1) +
+  ggrepel::geom_text_repel(
+    aes(label = label_tf),
+    color = "black", na.rm = TRUE, size = 4, max.overlaps = Inf,
+    box.padding = 0.5
+  ) +
+  scale_color_manual(values = my.pal, name = NULL, na.value = 'grey70') +
+  shared_scales +
+ labs(x = "TF Rank", y = "Log2 FC (motif deviation)", title = "Arm: aTcm vs 100dpi: cTcm") +
+  plot.theme +
+  scale_x_continuous(expand = expansion(mult = c(0.05, 0.05)))
+
+p_cTcm_vs_Tpex
+p_cTcm_vs_aTcm
+
+
+# --- 4) plot both --------------------------------------------------------------
+# shared scales so the two plots are visually comparable
+y_range <- range(c(plot_df_cTcm_vs_Tpex$logFC, plot_df_cTcm_vs_aTcm$logFC), na.rm = TRUE)
+y_limits <- y_range + c(-1, 1) * diff(y_range) * 0.05  # 5% padding on each end
+
+shared_scales <- list(
+  scale_y_continuous(limits = y_limits),
+  scale_size_continuous(name = "neglog10p", limits = size_limits, breaks = size_breaks)
+)
+
+make_motif_plot_df <- function(motif_df, motifs_to_label) {
+  motif_df %>%
+    dplyr::mutate(
+      motif_short = str_extract(motif, "(?<=_)[A-Za-z0-9]+(?=_[DI](_|$))"),
+      neglog10p = -log10(P.Value),
+      label_tf = dplyr::case_when(
+        motif_short %in% motifs_to_label ~ motif_short,
+        motif %in% motifs_to_label ~ motif,
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    dplyr::arrange(logFC) %>%
+    dplyr::mutate(tf_rank = dplyr::row_number())
+}
+
+# stitch plots
+p1 <- p_cTcm_vs_Tpex + theme(legend.position = "none")
+p2 <- p_cTcm_vs_aTcm + theme(legend.position = "none")
+legend <- get_legend(p_cTcm_vs_Tpex + theme(legend.position = "right"))
+
+plot_grid(
+  plot_grid(p1, p2, ncol = 1, align = "v", axis = "lr"),
+  legend,
+  ncol = 2, rel_widths = c(1, 0.3)
+)
+
+# ---  export differential motif results ----------------------------------------
+motifs_dir <- "~/Experiments/CR76_bATACseq_Cl13andArmMem/Analysis/6_ForPaper/revision_outs/motfs_export"
+dir.create(motifs_dir, recursive = TRUE, showWarnings = FALSE)
+
+export_motif_results <- function(motif_df, name, dir = motifs_dir) {
+  # all motifs, sorted by p-value
+  readr::write_csv(motif_df, file.path(dir, paste0(name, "_all.csv")))
+
+  # significant motifs only, ordered by direction then effect size
+  sig_df <- motif_df %>%
+    dplyr::filter(sig != "ns") %>%
+    dplyr::arrange(direction, dplyr::desc(abs(logFC)))
+  readr::write_csv(sig_df, file.path(dir, paste0(name, "_significant.csv")))
+
+  message(name, ": ", nrow(sig_df), " significant of ", nrow(motif_df), " motifs")
+  invisible(sig_df)
+}
+
+export_motif_results(motif_cTcm_vs_Tpex, "cTcm_vs_Tpex_motifs")
+export_motif_results(motif_cTcm_vs_aTcm, "cTcm_vs_aTcm_motifs")
+```
+
+# compare motifs among CX3CR1+ cells
+```{r}
+library(limma)
+library(stringr)
+library(ggrepel)
+
+# --- 1) differential motif function ---------------------------------------------
+run_motif_diff <- function(dev_obj, z_scores_full, group1, group2,
+                            padj_cutoff = 0.05, log2FC_cutoff = 0.25) {
+  # group1/group2: full sampleGroup label strings
+  # positive logFC = higher deviation z-score in group1 relative to group2
+  idx <- which(colData(dev_obj)$sampleGroup %in% c(group1, group2))
+  z_df <- z_scores_full[, idx] %>% as.data.frame()
+  sample_groups <- colData(dev_obj)$sampleGroup[idx]
+
+  design <- model.matrix(~ factor(sample_groups, levels = c(group2, group1)))
+  colnames(design) <- c("Intercept", "group1_vs_group2")
+  fit <- lmFit(z_df, design)
+  fit <- eBayes(fit)
+  topTable(fit, coef = "group1_vs_group2", number = Inf) %>%
+    as.data.frame() %>%
+    tibble::rownames_to_column("motif") %>%
+    dplyr::mutate(
+      direction = ifelse(logFC > 0, group1, group2),
+      sig = ifelse(adj.P.Val < padj_cutoff & abs(logFC) > log2FC_cutoff, direction, "ns")
+    ) %>%
+    dplyr::arrange(P.Value)
+}
+
+# --- 2) define the four comparisons -----------------------------------------
+# group1 = positive FC direction, group2 = negative FC direction
+comparisons <- list(
+  KLR_vs_EM1  = list(group1 = "100+ dpi: cTem_1", group2 = "28 dpi: Tex-KLR",
+                      title = "100+ dpi: cTem_1 vs 28 dpi: Tex-KLR",
+                      motifs_to_label = c("Batf", "Nfatc3", "Junb", "Bcl6", "Izkf4", "Nfkb1")),
+  Int_vs_EM2  = list(group1 = "100+ dpi: cTem_2", group2 = "28 dpi: Tex-Int",
+                      title = "100+ dpi: cTem_2 vs 28 dpi: Tex-Int",
+                      motifs_to_label = c("Batf", "Nfatc3", "Izkf4", "Tcf7l2", "Nfkb1")),
+  aTem_vs_EM1 = list(group1 = "100+ dpi: cTem_1", group2 = "Arm: aTem",
+                      title = "100+ dpi: cTem_1 vs Arm: aTem",
+                      motifs_to_label = c("Lef1", "Prdm1", "Batf", "Smarcc1", "Tcf7")),
+  aTem_vs_EM2 = list(group1 = "100+ dpi: cTem_2", group2 = "Arm: aTem",
+                      title = "100+ dpi: cTem_2 vs Arm: aTem",
+                      motifs_to_label = c("Lef1", "Prdm1", "Batf", "Smarcc1", "Tcf7l2"))
+)
+
+# --- 3) run all four diffs ---------------------------------------------------
+motif_results <- purrr::map(comparisons, function(cmp) {
+  run_motif_diff(
+    dev_obj = dev_obj,
+    z_scores_full = z_scores_full,
+    group1 = cmp$group1,
+    group2 = cmp$group2
+  )
+})
+
+purrr::walk(names(motif_results), function(nm) {
+  message(nm); print(head(motif_results[[nm]])); print(table(motif_results[[nm]]$sig))
+})
+
+
+
+# --- 4) build plotting data frames -------------------------------------------
+make_motif_plot_df <- function(motif_df, motifs_to_label) {
+  motif_df %>%
+    dplyr::mutate(
+      motif_short = str_extract(motif, "(?<=_)[A-Za-z0-9]+(?=_[DI](_|$))"),
+      neglog10p = -log10(P.Value),
+      label_tf = dplyr::case_when(
+        motif_short %in% motifs_to_label ~ motif_short,
+        motif %in% motifs_to_label ~ motif,
+        TRUE ~ NA_character_
+      )
+    ) %>%
+    dplyr::arrange(logFC) %>%
+    dplyr::mutate(tf_rank = dplyr::row_number()) %>%
+    dplyr::arrange(sig != "ns")   # draws "ns" points first (bottom), significant points last (top)
+}
+
+plot_dfs <- purrr::map2(motif_results, comparisons, function(res, cmp) {
+  make_motif_plot_df(res, cmp$motifs_to_label)
+})
+
+# --- 5) shared scales across all four plots -----------------------------------
+all_logFC <- unlist(purrr::map(plot_dfs, "logFC"))
+y_range <- range(all_logFC, na.rm = TRUE)
+y_limits <- y_range + c(-1, 1) * diff(y_range) * 0.05
+
+all_neglog10p <- unlist(purrr::map(plot_dfs, "neglog10p"))
+size_limits <- range(all_neglog10p, na.rm = TRUE)
+size_breaks <- scales::breaks_pretty(n = 4)(size_limits)
+
+shared_scales <- list(
+  scale_y_continuous(limits = y_limits),
+  scale_size_continuous(name = "neglog10p", limits = size_limits, breaks = size_breaks)
+)
+
+shared_scales <- list(
+  scale_y_continuous(limits = y_limits),
+  scale_size_continuous(name = "neglog10p", limits = size_limits, breaks = size_breaks)
+)
+
+# --- 6) build each plot --------------------------------------------------------
+make_volcano_plot <- function(plot_df, title) {
+  ggplot(plot_df, aes(x = tf_rank, y = logFC, color = sig, size = neglog10p)) +
+    geom_point(alpha = 1) +
+    ggrepel::geom_text_repel(
+      aes(label = label_tf),
+      color = "black", na.rm = TRUE, size = 4, max.overlaps = Inf,
+      box.padding = 0.5
+    ) +
+    scale_color_manual(values = my.pal, name = NULL, na.value = 'grey70') +
+    shared_scales +
+    labs(x = "Ranked TFs (cTem Enrichment)", y = "Log2 FC (motif deviation)", title = title) +
+    plot.theme +
+    scale_x_continuous(expand = expansion(mult = c(0.05, 0.05)))
+}
+
+plots_list <- purrr::map2(plot_dfs, comparisons, function(df, cmp) {
+  make_volcano_plot(df, cmp$title)
+})
+
+
+
+# --- 7) stitch as 2x2 grid with shared legend ----------------------------------
+plots_no_legend <- purrr::map(plots_list, ~ .x + theme(legend.position = "none"))
+legend <- get_legend(plots_list[[1]] + theme(legend.position = "right"))
+
+plots <- plot_grid(
+  plots_no_legend$KLR_vs_EM1,  plots_no_legend$Int_vs_EM2, plots_no_legend$aTem_vs_EM1, plots_no_legend$aTem_vs_EM2,
+  ncol = 4, align = "vh", axis = "lrbt"
+)
+
+plot_grid(plots, legend, ncol = 2, rel_widths = c(1, 0.15))
+ggsave(path = outs, file = "ChromVarMotifs--CX3CR1.pdf", height = 3.5, width = 16)
+
+
+# --- export differential motif results ----------------------------------------
+motifs_dir <- "~/Experiments/CR76_bATACseq_Cl13andArmMem/Analysis/6_ForPaper/revision_outs/motfs_export"
+dir.create(motifs_dir, recursive = TRUE, showWarnings = FALSE)
+
+export_motif_results <- function(motif_df, name, dir = motifs_dir) {
+  # all motifs, sorted by p-value
+  readr::write_csv(motif_df, file.path(dir, paste0(name, "_motifs_all.csv")))
+
+  # significant motifs only, ordered by direction then effect size
+  sig_df <- motif_df %>%
+    dplyr::filter(sig != "ns") %>%
+    dplyr::arrange(direction, dplyr::desc(abs(logFC)))
+  readr::write_csv(sig_df, file.path(dir, paste0(name, "_motifs_significant.csv")))
+
+  message(name, ": ", nrow(sig_df), " significant of ", nrow(motif_df), " motifs")
+  invisible(sig_df)
+}
+
+purrr::iwalk(motif_results, ~ export_motif_results(.x, .y))
+
+```
+
+# set up for plotting browser tracks
+```{r}
+library(trackplot)
+library(Seurat)
+library(Signac)
+
+# need a signac object for making gene plots - needs to be same species
+sig.obj <- read_rds("~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/analysis_d21vsd160/SignacObjects/5A_scATAC_d21_d160_Integrated.Rds")
+
+# set environment so trackplot finds bwtool
+Sys.setenv(PATH=paste0(Sys.getenv('PATH'),':/home/colin/bin/'))
+
+# load in bigwigs
+bigwig_files <- list.files("~/Experiments/CR76_bATACseq_Cl13andArmMem/rawdata/BigWig/output", pattern = "^group", full.names = T)
+
+bigWigs = read_coldata(bws = bigwig_files, build = "mm10")
+
+# use setNames to set bigwig file names
+mapping <- setNames(
+                  # new names
+                       c("exlude01", 
+                        "Arm: aTcm", 
+                        "exlude02", 
+                        "Arm: aTem", 
+                        "28 dpi: Tex-Prog", 
+                        "28 dpi: Tex-Prog CD62L+",
+                        "28 dpi: Tex-Int",
+                        "28 dpi: Tex-KLR", 
+                        "28 dpi: Tex-Term",
+                        "100+ dpi: Tex-Prog",
+                        "100+ dpi: cTcm",
+                        "100+ dpi: cTem_2", 
+                        "100+ dpi: cTem_1", 
+                        "exlude03"),
+                      
+                      
+                    #old names based on file names (substr(7,21))
+                      c("group_Arm_d167_62Lneg_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_Arm_d167_62Lpos_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_Arm_d167_Naive_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_Arm_d167_Teff_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d028_62Lneg_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d028_62Lpos_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d028_Int_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d028_KLR_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d028_Term_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d167_62Lneg_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d167_62Lpos_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d167_Int_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d167_KLR_TileSize-5_NormMethod-ReadsInTSS" , 
+                        "group_C13_d167_Term_TileSize-5_NormMethod-ReadsInTSS" 
+                        ))
+
+
+bigWigs$bw_sample_names <- mapping[bigWigs$bw_sample_names]
+
+# select only samples that have a color and rearrange by palette order
+bigWigs_subset <- bigWigs[bigWigs$bw_sample_names %in% names(my.pal)] 
+
+bigWigs_subset
+
+# function to plot browser tracks in ggplot
+plot_track <- function(gene, loci) {
+  
+      # extract tracks with trackplot
+      t = track_extract(colData = bigWigs_subset,
+                        loci = loci)
+      # bind all tracks together
+      plot_list <- lapply(names(t$data ), function(name) {
+        df <- t$data [[name]]
+        df$Group <- name
+        df$chrloc <- loci
+        return(df)
+      })
+      
+      plot.df <- do.call(rbind, plot_list) %>%
+        mutate(Group = factor(Group, levels = names(my.pal)))
+      
+      # annotation to show  all peaks within correct chromosome
+      chr <- strsplit(loci, ":")[[1]][1]
+      peaks <- annotated_peaks %>% filter(seqnames == chr) 
+      
+      # limits for plot
+      geneloc <- strsplit(loci, ":")[[1]][2] %>% strsplit("-")
+          min <- geneloc[[1]][1] %>% as.numeric()
+          max <- geneloc[[1]][2] %>% as.numeric()
+      
+
+      # generate track plots
+      p <- plot.df %>% pivot_longer(cols = c(start, end)) %>%
+        ggplot() +
+        geom_rect(data = peaks, aes(xmin = start, xmax = end), ymin = 0, ymax = Inf, show.legend = F, fill = "grey80", alpha = 0.5) + # peak annotation
+        geom_line(show.legend = F, aes(x = value, y = max, color = Group)) +
+        geom_area(show.legend = F, aes(x = value, y = max, fill = Group)) +
+        facet_grid(Group ~  chrloc, switch = "x") +
+        scale_fill_manual(values = my.pal) +scale_color_manual(values = my.pal) +
+        annotate("segment", x=-Inf, xend=Inf, y=-Inf, yend=-Inf) +
+        scale_x_continuous(limits = c(min, max), expand = expansion(mult = c(0.01, 0.01))) +
+        scale_y_continuous(expand = expansion(mult = c(0.0, 0.05))) +
+        ggtitle(gene) +
+        theme_void() +
+        theme(plot.title = element_text(hjust=0.5, face = "italic"),
+              strip.text.y = element_text(hjust = 0, vjust = 0.3),
+              strip.text.x = element_text(hjust = 1))
+         
+      # add in annotation of gene
+      gene_plot <- AnnotationPlot(
+        object = sig.obj,region = gsub(":", "-", loci)) &
+        scale_x_continuous(limits = c(min, max), expand = expansion(mult = c(0.01, 0.01))) &
+        scale_y_continuous(limits = c(0.95,1.05)) &
+        theme_void()
+
+      plot <- plot_grid(p, gene_plot, ncol =1, align = "vh", axis = "lr", rel_heights = c(8,1))
+
+      return(plot)
+
+}
+
+
+```
+
+# plot browser tracks in ggplot
+```{r}
+plot_track(gene = "Pdcd1", loci = "chr1:94036305-94077553")
+ggsave(path = outs, "6C_BrowserTrackPdcd1.pdf", height = 5, width = 3.4)
+
+```
+
+# replot browser tracks for TFs - make boxes for peaks bigger because of the large gene size
+```{r}
+# function to plot browser tracks in ggplot
+plot_track2 <- function(gene, loci) {
+  
+      # extract tracks with trackplot
+      t = track_extract(colData = bigWigs_subset,
+                        loci = loci)
+      # bind all tracks together
+      plot_list <- lapply(names(t$data ), function(name) {
+        df <- t$data [[name]]
+        df$Group <- name
+        df$chrloc <- loci
+        return(df)
+      })
+      
+      plot.df <- do.call(rbind, plot_list) %>%
+        mutate(Group = factor(Group, levels = names(my.pal)))
+      
+      # annotation to show  all peaks within correct chromosome
+      chr <- strsplit(loci, ":")[[1]][1]
+      peaks <- annotated_peaks_clusters %>% filter(seqnames == chr) 
+      # limits for plot
+      geneloc <- strsplit(loci, ":")[[1]][2] %>% strsplit("-")
+          min <- geneloc[[1]][1] %>% as.numeric() 
+          max <- geneloc[[1]][2] %>% as.numeric() 
+      
+
+      # generate track plots
+      p <- plot.df %>% pivot_longer(cols = c(start, end)) %>%
+        ggplot() +
+        geom_rect(data = peaks, 
+                  aes(xmin = start-1700, xmax = end+1700), ymin = 0, ymax = Inf, show.legend = F, fill = "grey80", alpha = 0.5) + # peak annotation
+        geom_line(show.legend = F, aes(x = value, y = max, color = Group)) +
+        geom_area(show.legend = F, aes(x = value, y = max, fill = Group)) +
+        facet_grid(Group ~  chrloc, switch = "x") +
+        scale_fill_manual(values = my.pal) +scale_color_manual(values = my.pal) +
+        annotate("segment", x=-Inf, xend=Inf, y=-Inf, yend=-Inf) +
+        scale_x_continuous(limits = c(min, max), expand = expansion(mult = c(0.01, 0.01))) +
+        scale_y_continuous(expand = expansion(mult = c(0.0, 0.05))) +
+        ggtitle(gene) +
+        theme_void() +
+        theme(plot.title = element_text(hjust=0.5, face = "italic"),
+              strip.text.y = element_text(hjust = 0, vjust = 0.3),
+              strip.text.x = element_text(hjust = 1))
+         
+      # add in annotation of gene
+      gene_plot <- AnnotationPlot(
+        object = sig.obj,region = gsub(":", "-", loci)) &
+        theme_void() &
+        scale_x_continuous(limits = c(min, max), expand = expansion(mult = c(0.01, 0.01))) &
+        scale_y_continuous(limits = c(0.95,1.05)) &
+        theme_void()
+
+      plot <- plot_grid(p, gene_plot, ncol =1, align = "vh", axis = "lr", rel_heights = c(8,1))
+
+      return(plot)
+
+}
+```
+
+# plot tox browser track
+```{r}
+plot_track2(gene = "Tox", loci = "chr4:6671353-7035799")
+```
+
+# annotate peaks in clusters (for making figures)
+```{r}
+# Tox        
+loci = "chr4:6671353-7035799"
+      
+chr <- strsplit(loci, ":")[[1]][1]
+peaks <- annotated_peaks_clusters %>% filter(seqnames == chr) 
+      
+# limits for plot
+geneloc <- strsplit(loci, ":")[[1]][2] %>% strsplit("-")
+  min <- geneloc[[1]][1] %>% as.numeric() 
+  max <- geneloc[[1]][2] %>% as.numeric() 
+      
+gene_plot <- AnnotationPlot(
+        object = sig.obj,region = gsub(":", "-", loci)) &
+        scale_x_continuous(limits = c(min, max), expand = expansion(mult = c(0.01, 0.01))) &
+        scale_y_continuous(limits = c(0.95,1.05)) &
+        theme_bw() &
+        geom_rect(data = peaks, aes(xmin = start-1700, xmax = end+1700, fill = cluster), ymin = 0, ymax = Inf, show.legend = T, alpha = 0.5)
+
+gene_plot
+
+
+#PDCD1
+
+loci = "chr1:94036305-94077553"
+chr <- strsplit(loci, ":")[[1]][1]
+peaks <- annotated_peaks_clusters %>% filter(seqnames == chr) 
+      
+# limits for plot
+geneloc <- strsplit(loci, ":")[[1]][2] %>% strsplit("-")
+  min <- geneloc[[1]][1] %>% as.numeric() 
+  max <- geneloc[[1]][2] %>% as.numeric() 
+      
+gene_plot <- AnnotationPlot(
+        object = sig.obj,region = gsub(":", "-", loci)) &
+        scale_x_continuous(limits = c(min, max), expand = expansion(mult = c(0.01, 0.01))) &
+        scale_y_continuous(limits = c(0.95,1.05)) &
+        theme_bw() &
+        geom_rect(data = peaks, aes(xmin = start, xmax = end, fill = cluster), ymin = 0, ymax = Inf, show.legend = T, alpha = 0.5)
+
+gene_plot
+
+```
+
+
+
+
+

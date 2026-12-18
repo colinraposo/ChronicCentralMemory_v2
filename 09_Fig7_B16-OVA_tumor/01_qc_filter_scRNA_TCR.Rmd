@@ -1,0 +1,310 @@
+# load common libraries
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse) 
+    library(Seurat)
+    library(RColorBrewer)
+    library(viridis)
+    library(cowplot)
+    library(data.table)
+    library(ggpubr)
+    library(ComplexHeatmap)
+  })
+
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's\ Files/Satpathy Lab Rotation/Experiments/CR200 - B16-OVA 10X"
+outs <- paste0(path, "/01_scAnalysis/outs")
+
+
+```
+
+# helper functions for generating seurat object
+```{r}
+###TCR Helper Functions for Creating Seurat Object
+
+###TCR Helper Functions
+
+# ==== color palettes ====
+# TCR chains captured palette
+tcr_chains_pal <- c("#006080","#008EA0FF", 
+                    "#6BAED6", "#C6DBEF", "#238B45", "#74C476",
+                    "#FF6F00FF", "#C71000FF", "#b8b8b899")
+names(tcr_chains_pal) <- c("ab", "aab", 
+                           "a", "aa", "b", "bb", 
+                           "abb", "aabb", "none")
+
+
+# ==== HELPER FUNCTIONS: SEURAT OBJECT CREATION ====
+
+extract_tcr_chains <- function(tcr_data, aa=TRUE, nt=TRUE) {
+  
+  if (aa) {
+    # check that required cdr3 columns are present
+    if (! "cdr3s_aa" %in% colnames(tcr_data)) {
+      stop("cdr3s_aa column not found in data")
+    }
+    
+    # split cdr3s into individual chains (aa)
+    tcr_data$TRA_aa <- gsub(".*?TRA:(\\w+);*.*", "\\1", tcr_data$cdr3s_aa)
+    tcr_data$TRA_aa[grepl("TRB:", tcr_data$TRA_aa)] <- NA
+    
+    tcr_data$TRA_secondary_aa <- gsub(".*?TRA:.*;TRA:(\\w+).*", "\\1", tcr_data$cdr3s_aa)
+    tcr_data$TRA_secondary_aa[grepl("TR[AB]:", tcr_data$TRA_secondary_aa)] <- NA
+    
+    tcr_data$TRB_aa <- gsub(".*?TRB:(\\w+);*.*", "\\1", tcr_data$cdr3s_aa)
+    tcr_data$TRB_aa[grepl("TRA:", tcr_data$TRB_aa)] <- NA
+    
+    tcr_data$TRB_secondary_aa <- gsub(".*TRB:.*TRB:(\\w+);*.*", "\\1", tcr_data$cdr3s_aa)
+    tcr_data$TRB_secondary_aa[grepl("TR[AB]:", tcr_data$TRB_secondary_aa)] <- NA
+  }
+  
+  if (nt) {
+    # check that required cdr3 columns are present
+    if (! "cdr3s_nt" %in% colnames(tcr_data)) {
+      stop("cdr3s_aa column not found in data")
+    }
+    
+    # split cdr3s into individual chains (nt)
+    tcr_data$TRA_nt <- gsub(".*?TRA:(\\w+);*.*", "\\1", tcr_data$cdr3s_nt)
+    tcr_data$TRA_nt[grepl("TRB:", tcr_data$TRA_nt)] <- NA
+    
+    tcr_data$TRA_secondary_nt <- gsub(".*?TRA:.*;TRA:(\\w+).*", "\\1", tcr_data$cdr3s_nt)
+    tcr_data$TRA_secondary_nt[grepl("TR[AB]:", tcr_data$TRA_secondary_nt)] <- NA
+    
+    tcr_data$TRB_nt <- gsub(".*?TRB:(\\w+);*.*", "\\1", tcr_data$cdr3s_nt)
+    tcr_data$TRB_nt[grepl("TRA:", tcr_data$TRB_nt)] <- NA
+    
+    tcr_data$TRB_secondary_nt <- gsub(".*TRB:.*TRB:(\\w+);*.*", "\\1", tcr_data$cdr3s_nt)
+    tcr_data$TRB_secondary_nt[grepl("TR[AB]:", tcr_data$TRB_secondary_nt)] <- NA
+  }
+  
+  return(tcr_data)
+}
+
+# extract chain combination (i.e. alpha, beta, alpha/beta, alpha/alpha/beta, etc.)
+count_chains <- function(cdr3s_aa) {
+  
+  if (is.na(cdr3s_aa)) {
+    return(NA)
+  }
+  
+  a_count <- stringr::str_count(cdr3s_aa, "TRA:")
+  b_count <- stringr::str_count(cdr3s_aa, "TRB:")
+  
+  chains <- paste(c(rep("a", a_count), rep("b", b_count)), collapse="")
+  
+  return(chains)
+}
+
+# merge cellranger vdj clone annotations with clonotypes
+add_gene_annot <- function(chain, clonotypes, clonotype_annot) {
+  xcols <- c("clonotype_id", paste0(chain, "_aa"))
+  ycols <- c("clonotype_id", "cdr3")
+  
+  clonotypes <- dplyr::left_join(clonotypes, clonotype_annot[,c("clonotype_id", "v_gene", "d_gene", 
+                                                                "j_gene", "c_gene", "cdr3")],
+                                 by = setNames(ycols, xcols)
+  )
+  
+  ncols <- ncol(clonotypes)
+  colnames(clonotypes)[(ncols-3):ncols] <- paste(chain, colnames(clonotypes)[(ncols-3):ncols], sep="_")
+  
+  return(clonotypes)
+}
+
+# calculate proportion of cells with TCR chains captured
+tcr_capture_rate <- function(obj, group_var, facet_var=NULL) {
+  
+  # convert to metadata in case input is seurat data object
+  # enables function to accept either seurat obj, seurat metadata, or other dataframe
+  if(class(obj) == "Seurat") {
+    obj <- obj[[]]
+  }
+  
+  if (is.null(obj$cdr3s_aa)) {
+    print("no cdr3s_aa column")
+    return(NULL)
+  }
+  
+  # check TCR chains captured exists in dataframe
+  # if not, calculate
+  if (! "chains" %in% colnames(obj)) {
+    obj$chains <- sapply(obj$cdr3s_aa, count_chains)
+  }
+  
+  if (!is.null(facet_var)) {
+    groups <- c(group_var, facet_var, "chains")
+  } else {
+    groups <- c(group_var, "chains")
+  }
+  tcr_capture_df <- obj %>% group_by_at(groups) %>% 
+    dplyr::summarize(num_cells=n())
+  
+  tcr_capture_df$chains[is.na(tcr_capture_df$chains)] <- "none"
+  tcr_capture_df$chains <- factor(tcr_capture_df$chains, 
+                                  levels=names(tcr_chains_pal))
+  
+  p <- ggplot(tcr_capture_df, aes_string(x=group_var, y="num_cells", fill="chains")) +
+    geom_bar(stat="identity", position = position_fill(reverse = TRUE)) + 
+    coord_cartesian(expand=F) +
+    scale_fill_manual(values=tcr_chains_pal, na.value="grey", name="TCR chains") +
+    labs(y="Proportion of cells") + 
+    theme_classic() 
+  
+  if (!is.null(facet_var)) {
+    p <- p + facet_grid(as.formula(paste("~", facet_var)), space="free_x", scales="free_x")
+  }
+  
+  res <- list(plot=p, data=tcr_capture_df)
+  return(res)
+}
+```
+
+# generate seurat objects from cell ranger outs
+```{r}
+lanes <- c("CR200_tdLN", "CR200_Tumor") # run function that creates a so for each 10X lane
+
+so.list <- lapply(lanes, function(x){
+
+  # define paths for the individual lane
+  gex_path <- paste0(path, "/00_CellRangerOuts/" , x)
+  tcr_path <- paste0(path, "/00_CellRangerOuts/" , x)
+  
+  # generate counts matrix
+  counts <- Read10X_h5(paste0(gex_path , "/filtered_feature_bc_matrix.h5"))
+  
+  # Append TCR information to metadata tables
+  tcr_table <- fread(input = paste0(tcr_path, "/filtered_contig_annotations.csv"))
+  
+  clonotype_table <- fread(input = paste0(tcr_path, "/clonotypes.csv"))
+  
+  # extract individual TCR chains
+  clonotype_table <- extract_tcr_chains(clonotype_table, aa=TRUE, nt=TRUE)
+  
+  #unique tcrs
+  consensus_table <- unique(tcr_table[,c("raw_clonotype_id", "chain", "cdr3", "cdr3_nt", "v_gene", "d_gene", "j_gene", "c_gene")])
+  colnames(consensus_table)[1] <- "clonotype_id" 
+  
+  # create dataframe with all clonotype information 
+  chains <- c("TRA", "TRB", "TRA_secondary", "TRB_secondary")
+  
+  for (chain in chains) {
+    clonotype_table <- add_gene_annot(chain, clonotype_table, consensus_table)
+  }
+  
+  clonotype_table <- clonotype_table[!duplicated(clonotype_table$clonotype_id)]
+  
+  tcr <- tcr_table[,c("barcode", "raw_clonotype_id")]
+  names(tcr)[names(tcr) == "raw_clonotype_id"] <- "clonotype_id"
+  tcr <- tcr[!duplicated(tcr$barcode), ]
+  #add tcr data to dataframe with all
+  tcr_data <- merge(tcr, clonotype_table, by="clonotype_id", all.x = TRUE)
+  # TCR chains captured
+  tcr_data$chains <- sapply(tcr_data$cdr3s_aa, count_chains)
+  
+  rownames(tcr_data) <- tcr_data$barcode
+  
+  so <- CreateSeuratObject(counts = counts, meta.data = tcr_data)
+  
+  so$orig.ident <- x
+  
+  print(paste("finished lane:", x))
+  
+  return(so)
+
+})
+
+so.list
+
+```
+
+# tcr QC
+```{r}
+
+tcr.plots <- lapply(so.list, function(x){
+  tcr_capture_res <- tcr_capture_rate(x, group_var = "orig.ident")
+  return(tcr_capture_res$plot + xlab(element_blank()))
+})
+
+do.call(ggarrange , c(tcr.plots, common.legend = T, legend = "right" , ncol = 4))
+
+```
+
+# add percent MT and cell cycle to seurat object
+```{r}
+# add percent mt 
+so.list <- lapply(so.list, function(so){
+  so$percent.mt <- PercentageFeatureSet(so, pattern = "^mt-")
+
+  return(so)
+})
+```
+
+# initial filtering of SO based on MT and features
+```{r}
+# calculate cutoffs for % mito and n feature - based on 2x SD for features and 95%il for %mito
+nfeature_cutoffs_list <- lapply(so.list, 
+                                function(x) {
+                                  data.frame(orig.ident=unique(x$orig.ident),
+                                             nfeature_min=max(1000, mean(x$nFeature_RNA) - 2*sd(x$nFeature_RNA)),
+                                             nfeature_max=mean(x$nFeature_RNA) + 2*sd(x$nFeature_RNA),
+                                             mito=min(4, quantile(x$percent.mt, 0.95))
+                                            )
+                                })
+nfeature_cutoffs <- do.call(rbind, nfeature_cutoffs_list)
+rownames(nfeature_cutoffs) <- nfeature_cutoffs$orig.ident
+
+nfeature_cutoffs
+
+write.csv(nfeature_cutoffs, file = paste0(outs, "/nfeaturecutoffs.csv"))
+
+# library QC metrics
+qc_metrics_list <- lapply(so.list, 
+                          function(x) x[[c("orig.ident", "nFeature_RNA", "nCount_RNA", "percent.mt" , "chains")]])
+
+qc_metrics <- do.call(rbind, qc_metrics_list)
+
+p1 <- ggplot(qc_metrics, aes(x=percent.mt, y = nFeature_RNA))  + 
+  geom_point(size = 0.1) + 
+  stat_density_2d(aes(fill = ..level..), geom = "polygon", show.legend = F) +
+  facet_wrap(~orig.ident) + scale_x_log10() +
+  scale_fill_viridis(option = "magma") +
+  geom_rect(data = nfeature_cutoffs ,
+           aes(x = mito, xmin = 0, xmax = mito,
+               y = nfeature_min, ymin = nfeature_min,  ymax= nfeature_max),
+           colour="red", lty=2, size=0.5, fill = "transparent")
+
+p3 <- ggplot(qc_metrics, aes(x=percent.mt, y = nFeature_RNA, color = chains))  + 
+  geom_point(size = 0.1) + 
+  facet_wrap(~orig.ident) + scale_x_log10() +
+  scale_color_manual(values=tcr_chains_pal, na.value="grey", name="TCR chains")
+
+plot_grid(p1, p3, ncol = 2)
+
+ggsave(paste(outs, "nFeature_Cutoffs.pdf" , sep = "/"), width = 12)
+
+# set the TCR combinations which should not exist
+bad_tcr_combs <- c("aaaab", "aaabb","aaaaab","aaaabb","aaaabbb","aaab", "aaabbb","aabb", "aabbb", "abb", "abbb","aabbbb","abbbb")
+
+# filter Seurat objects
+filtered.so.list <- lapply(so.list, function(so) {
+  # define feature cutoffs for particular 10X lane
+  cut_offs <- nfeature_cutoffs %>% subset(orig.ident == so$orig.ident %>% unique) 
+  # define cells to keep 
+  so$keep <- so$nFeature_RNA > cut_offs$nfeature_min & 
+    so$nFeature_RNA < cut_offs$nfeature_max & 
+    so$percent.mt < cut_offs$mito & 
+    (!so$chains %in% bad_tcr_combs) 
+  so.filt <- subset(so, keep==TRUE)
+  return(so.filt)
+})
+
+# of cells in each lane
+lapply(filtered.so.list, function(so) {table(so$orig.ident)}) 
+ 
+```
+
+```{r}
+saveRDS(filtered.so.list, file = paste0(path, "/01_scAnalysis/seuratobjects/01_FilteredObj_NoDemux.rds"))
+
+```
+

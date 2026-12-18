@@ -1,0 +1,572 @@
+```{r}
+library(tidyverse)
+library(ggpubr)
+library(readxl)
+library(cowplot)
+library(Seurat)
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(cowplot)
+library(broom)
+library(MetBrewer)
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), 
+                                      strip.background = element_rect(fill = "transparent"), strip.text = element_text(size = 14))
+
+outs <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR179\ -\ Library\ Prep\ of\ RP-Pool1/analysis/outs"
+
+```
+# helper functions
+```{r}
+# rename clonotypes
+rename_clonotypes <- function(x) {
+  case_when(
+    str_detect(x, "^CR\\d+_merged_clonotype_") ~
+      str_replace(x,
+                  "^CR(\\d+)_merged_clonotype_(\\d+)$",
+                  "TCR\\1.\\2"),
+    str_detect(x, "^controls_") ~
+      str_remove(x, "^controls_"),
+    TRUE ~ x
+  )
+}
+
+
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+
+# plot themes
+```{r}
+# palette
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem 1" = "#f8a523",
+  "Tem 2" = "#f6d13a",
+  "Tex-Term" = "#bf3619",
+  "Tex-Int" = "#de311e",
+  "Tex-KLR" = "#E27E73",
+  "Tex-ISG" = "#a0a1d1",
+  "Tex-Prog" = "#a94d9a",
+  "Prolif" = "#e6af7c"
+  )
+
+clone.pal <- c("Divergent" = "#e6af7c", 
+               "Tcm Bias" = "#65c7ca",
+               "Tex-Term Bias" = "#bf3619",
+               "Tex-Prog Bias" = "#a94d9a", 
+               "Tem 1 Bias" = "#f8a523", 
+               "Tem 2 Bias" = "#f6d13a",
+               "Tex-KLR Bias" = "#E27E73",
+               "Tex-Int Bias" = "#de311e",
+               "Tex Bias" = "#bf3619"
+               )
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        strip.background = element_rect(fill = NA),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+```
+
+# import seurat object
+```{r}
+so <- readRDS("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR179\ -\ Library\ Prep\ of\ RP-Pool1/scRNA\ data/SeuratObjectProcessed_scRNATCR_antiPDL1.rds")
+so@meta.data$clone_id <- so$cdr3s_nt
+
+# dimplot
+DimPlot(so) & plot.theme.umap
+
+
+# append group info count and plot cells per group 
+so$Group2 %>% table
+
+so@meta.data <- so@meta.data %>% mutate(Group = case_when(
+  Group2 == "aPDL1" ~ "Cl13 d100+ (aPDL1)",
+  Group2 == "Arm" ~ "Arm d60+",
+  Group2 == "Cl13 d100+" ~ "Cl13 d100+",
+  Group2 == "PBS" ~ "Cl13 d100+", 
+  Group2 == "Cl13 d21-26" ~ "Cl13 d21-26"
+))
+
+DimPlot(so, split.by = "Group", ncol = 4) & plot.theme.umap
+```
+
+# import clonotype and avidity info
+```{r}
+# import all clonotypes and modify TCR info to be compatible with seurat
+clonotypes <- 
+  rbind(read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR120.csv") %>%
+          mutate(clonotype_id = paste0("CR120_", clonotype_id)), 
+        read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR119.csv") %>%
+          mutate(clonotype_id = paste0("CR119_", clonotype_id)), 
+        read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR82.csv") %>%
+          mutate(clonotype_id = paste0("CR082_", clonotype_id)))
+
+clonotypes <- clonotypes %>% dplyr::select(clonotype_id, chain, cdr3_nt) %>% pivot_wider(names_from = chain, values_from = cdr3_nt) %>% # rename with cdr3s_nt
+  mutate(cdr3s_nt = paste0("TRB:",TRB, ";TRA:", TRA)) %>% dplyr::select(-c(TRB,TRA)) %>% rename("clonotype" = "clonotype_id") %>% 
+  mutate(clonotype = rename_clonotypes(clonotype))
+
+# append avidity info
+avidity.df <- read.csv(paste0(outs, "/07_powerregressionavidity.csv")) %>%  # read in avidity inf
+  select(clonotype, avidity_neg_log10_b = avidity) 
+
+```
+
+# parse duplicate tcrs
+```{r}
+# identify duplicate TCRs
+clonotypes %>% group_by(cdr3s_nt) %>%  mutate(n = n()) %>% arrange(-n, cdr3s_nt)
+
+avidity.df
+
+# compare clones with same cdr3
+### Find clonotypes with duplicate cdr3s_nt sequences
+dup_cdr3s <- clonotypes %>%
+  group_by(cdr3s_nt) %>%
+  filter(n() == 2) %>%
+  summarise(
+    clonotype_1 = clonotype[1],
+    clonotype_2 = clonotype[2],
+    .groups = "drop"
+  )
+
+### Join avidity for both clonotypes
+dup_avidity <- dup_cdr3s %>%
+  left_join(avidity.df %>% select(clonotype, avidity_1 = avidity_neg_log10_b),
+            by = c("clonotype_1" = "clonotype")) %>%
+  left_join(avidity.df %>% select(clonotype, avidity_2 = avidity_neg_log10_b),
+            by = c("clonotype_2" = "clonotype"))
+
+dup_avidity
+
+### in most cases, only one clonotype even has enough reads. in the one case that it is shared, extremely similar value. this leads to confidence in the assay
+### to handle duplicates, just append experiment ID onto the front of the CDR3 for simplicity 
+
+```
+
+# append clonotype and avidity data
+```{r}
+# append avidity and clonotype info 
+clonotypes_with_avidity <- clonotypes %>% left_join(avidity.df)
+
+# add a column to merge by
+clonotypes_with_avidity <- clonotypes_with_avidity %>% 
+  mutate(cdr3_for_merge = paste0(
+    "CR",
+    as.integer(str_extract(clonotype, "(?<=TCR)\\d{3}")),
+    "_",
+    cdr3s_nt
+  ))
+  
+clonotypes_with_avidity
+
+# merge to seurat obj 
+meta.df <- so@meta.data %>% mutate(cdr3_for_merge = paste0(orig.ident, "_", cdr3s_nt)) %>%
+  left_join(select(clonotypes_with_avidity, -cdr3s_nt),
+            by = "cdr3_for_merge") 
+
+rownames(meta.df) <- rownames(so@meta.data)
+
+so@meta.data <- meta.df
+
+# clones per group
+so@meta.data %>%
+  group_by(Group) %>%
+  summarise(n_clonotypes = n_distinct(clonotype)) %>% 
+  ungroup %>% mutate(sum = sum(n_clonotypes))
+  
+plot.df <- so@meta.data %>%
+  group_by(Group) %>%
+  summarise(n_clonotypes = n_distinct(clonotype)) %>%
+  rbind(data_frame(Group = "Controls", n_clonotypes = 2)) %>%
+  mutate(Group = factor(Group, levels = c("Controls", 'Arm d60+', 'Cl13 d21-26', 'Cl13 d100+','Cl13 d100+ (aPDL1)'))) 
+
+
+plot.df
+
+plot.df %>% ggplot(aes(x = "1", y = n_clonotypes, fill = Group)) + 
+  geom_col() + 
+  plot.theme + 
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  labs(x = element_blank(), y = "Number of TCRs") + 
+  scale_y_continuous(expand = expansion(mult = c(0,0.05))) +
+  scale_fill_manual(values = met.brewer("Cross", 5, direction = -1))
+
+
+```
+
+
+# subset seurat object to be only clones with assessed avidity
+```{r}
+so@meta.data$keep <- "Yes"
+so@meta.data$keep[is.na(so@meta.data$avidity_neg_log10_b)] <- "No"
+so.assessed <- subset(so, keep == "Yes")
+
+
+#  =============== data processing =============== 
+DefaultAssay(so.assessed) <- "integrated"
+so.assessed <- FindVariableFeatures(so.assessed)    
+vf.clean <- remove_genes(VariableFeatures(so.assessed), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so.assessed <- ScaleData(so.assessed)
+so.assessed <- RunPCA(so.assessed, features = vf.clean)
+
+#  =============== clustering and dim reduction =============== 
+so.assessed <- RunUMAP(so.assessed, reduction = "pca", dims = 1:10, verbose = FALSE)
+so.assessed <- FindNeighbors(so.assessed, reduction = "pca", dims = 1:10, verbose = FALSE)
+so.assessed <- FindClusters(so.assessed, resolution = 0.3, verbose = FALSE)
+
+DimPlot(so.assessed, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+DimPlot(so.assessed, split.by = "Group", group.by = "orig.ident", label = TRUE, repel = TRUE, pt.size = 0.3, shuffle = TRUE) 
+
+so.assessed@meta.data$cell_cluster_original <- so.assessed@meta.data$cell_cluster #maintain original cluster IDs
+DimPlot(so.assessed, group.by = "cell_cluster_original", label = TRUE, repel = TRUE, pt.size = 0.3) 
+
+
+FeaturePlot(so.assessed, features = c("Pdcd1", "Klrg1", "Zeb2", "Tox", "Tcf7", "Cx3cr1", "Sell", "Slamf6"))
+
+#  =============== int and KLR will not separate so subset and recluster =============== 
+
+so.intklr <- so.assessed %>% subset(seurat_clusters == "3")
+so.intklr <- FindVariableFeatures(so.intklr)
+vf.intklr <- remove_genes(VariableFeatures(so.intklr), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so.intklr <- ScaleData(so.intklr)
+so.intklr <- RunPCA(so.intklr, features = vf.intklr)
+
+so.intklr <- RunUMAP(so.intklr, reduction = "pca", dims = 1:8, verbose = FALSE)
+so.intklr <- FindNeighbors(so.intklr, reduction = "pca", dims = 1:8, verbose = FALSE)
+so.intklr <- FindClusters(so.intklr, resolution = 0.1, verbose = FALSE)
+
+DimPlot(so.intklr, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+DimPlot(so.intklr, group.by = "cell_cluster_original", label = TRUE, repel = TRUE, pt.size = 0.3) 
+
+FeaturePlot(so.intklr, features = c("Pdcd1", "Klrg1", "Zeb2", "Tox"))
+
+klr.bars <- rownames(so.intklr@meta.data)[so.intklr$seurat_clusters %in% c("0", "2")]
+int.bars <- rownames(so.intklr@meta.data)[so.intklr$seurat_clusters %in% c("1")]
+
+
+# ===== rename clusters based on marker genes ========================
+so.assessed@meta.data$cell_cluster <- NA
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "0"] <- "Tem 1"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "1"] <- "Tex-Term"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "2"] <- "Tcm"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "3" & rownames(so.assessed@meta.data) %in% klr.bars] <- "Tex-KLR"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "3" & rownames(so.assessed@meta.data) %in% int.bars] <- "Tex-Int"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "4"] <- "Tem 2"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "5"] <- "Tex-Prog"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "6"] <- "Prolif"
+so.assessed@meta.data$cell_cluster[so.assessed$seurat_clusters == "7"] <- "Tex-ISG"
+
+
+DimPlot(so.assessed, group.by = "cell_cluster")
+DimPlot(so.assessed, group.by = "cell_cluster_original")
+Idents(so.assessed) <- factor(so.assessed$cell_cluster, levels = names(clusterpal))
+
+DimPlot(so.assessed)
+degs <- FindAllMarkers(so.assessed, assay = "RNA", only.pos = T, features = vf.clean)
+
+DimPlot(so.assessed) & scale_color_manual(values = clusterpal) & plot.theme.umap
+ggsave("12_UMAP_clusters.pdf", path = outs, width = 5, height = 3.4)
+
+DimPlot(so.assessed, label = T)
+
+
+```
+
+# avidity UMAPs
+```{r}
+FeaturePlot(so.assessed, features = "avidity_neg_log10_b", order = F) & scale_color_viridis_c(na.value = "grey80") &
+  plot.theme.umap & theme(plot.title = element_blank())
+
+
+p1 <- DimPlot(so.assessed) & scale_color_manual(values = clusterpal) & plot.theme.umap 
+
+p2 <- FeaturePlot(so.assessed, features = "avidity_neg_log10_b", order = F) & scale_color_viridis_c(na.value = "grey80", option = "D") &
+  plot.theme.umap & theme(plot.title = element_blank()) 
+
+plot_grid(p1, p2, ncol = 1, align = "v", axis = "lr")
+
+```
+
+
+# day 21 clone behaviors and avidity
+```{r}
+# find TCRab clones that are expanded (clone size>3)
+exp.clones.d21 <- so.assessed@meta.data %>% filter(Group == "Cl13 d21-26", chains =="ab") %>%
+  dplyr::count(clone_id, name = "CloneSize") %>% 
+  mutate(CloneFreq = CloneSize / sum(CloneSize)) %>% ungroup %>% 
+  dplyr::select(clone_id, CloneFreq, CloneSize) %>% filter(CloneSize > 3)
+
+# phenotype proportion per clone
+clone.df.d21 <- so.assessed@meta.data %>% filter(clone_id %in% exp.clones.d21$clone_id, Group == "Cl13 d21-26") %>% 
+  dplyr::count(cell_cluster, clone_id) %>%
+  group_by(clone_id) %>% mutate(n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster, values_from = n) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0))) %>% 
+  left_join(exp.clones.d21) %>%
+  left_join(
+    so.assessed@meta.data %>% filter(clone_id %in% exp.clones.d21$clone_id, Group == "Cl13 d21-26") %>%
+      group_by(clone_id) %>% summarise(avidity_neg_log10_b = mean(avidity_neg_log10_b, na.rm = TRUE)),
+    by = "clone_id"
+  )
+
+set.seed(22)
+clusters <- kmeans(clone.df.d21 %>% dplyr::select(-c(clone_id, CloneSize, CloneFreq, avidity_neg_log10_b)), centers = 9)
+clone.df.d21$Clone_Behavior <- clusters$cluster
+
+# rename clusters
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "1"] <- "Tex-Term Bias"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "2"] <- "Divergent"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "3"] <- "Tex-Int Bias"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "4"] <- "Tex-Term Bias"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "5"] <- "Divergent"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "6"] <- "Divergent"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "7"] <- "Divergent"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "8"] <- "Tex-Prog Bias"
+clone.df.d21$Clone_Behavior[clone.df.d21$Clone_Behavior == "9"] <- "Tex-KLR Bias"
+
+
+
+# heatmaps
+top.annot <- columnAnnotation(` ` = 
+                                clone.df.d21 %>% dplyr::select(-c(clone_id, Clone_Behavior, CloneSize, CloneFreq, avidity_neg_log10_b)) %>% colnames(),
+                             col = list(` ` = clusterpal), 
+                             show_legend = F)
+clone.hm <- clone.df.d21 %>% dplyr::select(-c(clone_id, Clone_Behavior, CloneSize, CloneFreq, avidity_neg_log10_b)) %>% 
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col= brewer.pal(9, "Purples"), 
+          top_annotation = top.annot,
+          row_split = clone.df.d21$Clone_Behavior,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0, 
+          width = unit(9*0.7, "cm"), height = unit(9*0.7, "cm"), column_dend_height = unit(0.2, "cm"),
+          column_title = paste0("n=", clone.df.d21$clone_id %>% length(), " Clones >3 Cells") 
+          )
+clone.hm
+```
+
+# d21 clone behaviors correlation with avidity
+```{r}
+# test avidity of each clone behavior vs total distribution (leave out tested behavior for each test)
+behaviors <- unique(clone.df.d21$Clone_Behavior)
+
+mw_results_clones <- map_dfr(behaviors, function(b) {
+  focal <- clone.df.d21 %>% filter(Clone_Behavior == b) %>% pull(avidity_neg_log10_b)
+  ref   <- clone.df.d21 %>% filter(Clone_Behavior != b) %>% pull(avidity_neg_log10_b)
+  test  <- wilcox.test(focal, ref)
+  tibble(Clone_Behavior = b, n = length(focal),
+         W_stat = test$statistic, p_value = test$p.value)
+}) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    p_label = ifelse(p_adj > 0.05, "ns", paste0("P=", signif(p_adj, 3))),
+    label = paste0(Clone_Behavior, " ", p_label)
+  )
+mw_results_clones
+
+# labels for plot
+y_label <- max(clone.df.d21$avidity_neg_log10_b, na.rm = TRUE) * 1.05
+median <- clone.df.d21$avidity_neg_log10_b %>% median
+
+# plot
+clone.df.d21 %>%
+  ggplot(aes(x = fct_reorder(Clone_Behavior, avidity_neg_log10_b))) + 
+  geom_hline(yintercept = median, linetype = "dashed") +
+  geom_boxplot(outlier.shape = NA, aes(y = avidity_neg_log10_b)) + 
+  geom_jitter(width = 0.1, size = 2, aes(color = Clone_Behavior, y = avidity_neg_log10_b)) +
+  geom_text(data = mw_results_clones,
+            aes(x = Clone_Behavior, y = y_label, label = p_label)) +
+  labs(y = "Avidity: -Log10(b)", x = element_blank()) +
+  scale_color_manual(values = clone.pal) + 
+  plot.theme + 
+  theme(legend.position = "none") + 
+  coord_cartesian(clip = "off") +
+  theme(plot.margin = margin(t = 20, r = 10, b = 10, l = 10)) +
+  coord_flip()
+
+ggsave("12_d21_boxplot.pdf", path = outs, width = 3, height = 3.4)
+
+# are certain clusters associated with high or low avidity
+clone.df.d21 %>%
+  pivot_longer(cols = c(`Tex-KLR`, `Tex-Int`, `Tex-Term`, `Tex-Prog`),
+               names_to = "cluster", values_to = "fraction") %>%
+  ggplot(aes(x = avidity_neg_log10_b, y = fraction)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", show.legend = F, aes(color = cluster, fill = cluster)) +
+  stat_cor(color = "black", size = 3) +
+  scale_color_manual(values = clusterpal) +  scale_fill_manual(values = clusterpal) +
+  facet_wrap(~cluster, scales = "free", ncol = 4) +
+  plot.theme +
+  labs(x = "Avidity: -Log10(b)", y = "Cluster Fraction of Clone") +
+  theme(strip.background = element_blank())
+
+ggsave("12_d21_correlations.pdf", path = outs, width = 10, height = 3)
+
+
+clone.df.d21 %>%
+  pivot_longer(cols = c(`Tex-KLR`, `Tex-Int`, `Tex-Term`, `Tex-Prog`),
+               names_to = "cluster", values_to = "fraction") %>%
+  group_by(cluster) %>%
+  summarise(
+    cor_test = list(cor.test(avidity_neg_log10_b, fraction, method = "pearson")),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    r           = map_dbl(cor_test, ~ .x$estimate),
+    p           = map_dbl(cor_test, ~ .x$p.value),
+    neg_log10_p = -log10(p),
+    sig         = ifelse(p < 0.05, "P<0.05", "ns"),
+    r_clamped   = pmax(pmin(r, 0.2), -0.2)
+  ) %>%
+  ggplot(aes(y = cluster, x = 1)) +
+  geom_point(aes(size = neg_log10_p, fill = r_clamped, color = sig),
+             shape = 21, stroke = 1.2) +
+  scale_fill_gradient2(low = "#762A83", mid = "white", high = "#F1A340",
+                       midpoint = 0, limits = c(-0.2, 0.2),
+                       oob = scales::squish, name = "Pearson r") +
+  scale_color_manual(values = c("P<0.05" = "black", "ns" = "white"), name = NULL) +
+  scale_size_continuous(range = c(6, 14), name = "-log10(p)") +
+  plot.theme +
+  labs(y = element_blank(), x = element_blank()) +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank()) 
+
+
+
+```
+
+
+
+
+# day 100 clone behaviors and avidity
+```{r}
+# find TCRab clones that are expanded (clone size>3)
+exp.clones.d100 <- so.assessed@meta.data %>% filter(Group == "Cl13 d100+", chains =="ab") %>%
+  dplyr::count(clone_id, name = "CloneSize") %>% 
+  mutate(CloneFreq = CloneSize / sum(CloneSize)) %>% ungroup %>% 
+  dplyr::select(clone_id, CloneFreq, CloneSize) %>% filter(CloneSize > 3)
+
+# phenotype proportion per clone
+clone.df.d100 <- so.assessed@meta.data %>% filter(clone_id %in% exp.clones.d100$clone_id, Group == "Cl13 d100+") %>% 
+  dplyr::count(cell_cluster, clone_id) %>%
+  group_by(clone_id) %>% mutate(n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster, values_from = n) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0))) %>% 
+  left_join(exp.clones.d100) %>%
+  left_join(
+    so.assessed@meta.data %>% filter(clone_id %in% exp.clones.d100$clone_id, Group == "Cl13 d100+") %>%
+      group_by(clone_id) %>% summarise(avidity_neg_log10_b = mean(avidity_neg_log10_b, na.rm = TRUE)),
+    by = "clone_id"
+  )
+
+set.seed(22)
+clusters <- kmeans(clone.df.d100 %>% dplyr::select(-c(clone_id, CloneSize, CloneFreq, avidity_neg_log10_b)), centers = 6)
+clone.df.d100$Clone_Behavior <- clusters$cluster
+
+# rename clusters
+clone.df.d100$Clone_Behavior[clone.df.d100$Clone_Behavior == "1"] <- "Divergent"
+clone.df.d100$Clone_Behavior[clone.df.d100$Clone_Behavior == "2"] <- "Tex Bias"
+clone.df.d100$Clone_Behavior[clone.df.d100$Clone_Behavior == "3"] <- "Divergent"
+clone.df.d100$Clone_Behavior[clone.df.d100$Clone_Behavior == "4"] <- "Tem 2 Bias"
+clone.df.d100$Clone_Behavior[clone.df.d100$Clone_Behavior == "5"] <- "Tem 1 Bias"
+clone.df.d100$Clone_Behavior[clone.df.d100$Clone_Behavior == "6"] <- "Tcm Bias"
+
+
+
+# heatmaps
+top.annot <- columnAnnotation(` ` = 
+                                clone.df.d100 %>% dplyr::select(-c(clone_id, Clone_Behavior, CloneSize, CloneFreq, avidity_neg_log10_b)) %>% colnames(),
+                             col = list(` ` = clusterpal), 
+                             show_legend = F)
+clone.hm <- clone.df.d100 %>% dplyr::select(-c(clone_id, Clone_Behavior, CloneSize, CloneFreq, avidity_neg_log10_b)) %>% 
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col= brewer.pal(9, "Purples"), 
+          top_annotation = top.annot,
+          row_split = clone.df.d100$Clone_Behavior,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0, 
+          width = unit(9*0.7, "cm"), height = unit(9*0.7, "cm"), column_dend_height = unit(0.2, "cm"),
+          column_title = paste0("n=", clone.df.d100$clone_id %>% length(), " Clones >3 Cells") 
+          )
+clone.hm
+
+```
+
+# d100 clone behaviors correlation with avidity
+```{r}
+# test avidity of each clone behavior vs total distribution (leave out tested behavior for each test)
+behaviors <- unique(clone.df.d100$Clone_Behavior)
+
+mw_results_clones <- map_dfr(behaviors, function(b) {
+  focal <- clone.df.d100 %>% filter(Clone_Behavior == b) %>% pull(avidity_neg_log10_b)
+  ref   <- clone.df.d100 %>% filter(Clone_Behavior != b) %>% pull(avidity_neg_log10_b)
+  test  <- wilcox.test(focal, ref)
+  tibble(Clone_Behavior = b, n = length(focal),
+         W_stat = test$statistic, p_value = test$p.value)
+}) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    p_label = ifelse(p_adj > 0.05, "ns", paste0("P=", signif(p_adj, 3))),
+    label = paste0(Clone_Behavior, " ", p_label)
+  )
+mw_results_clones
+
+# labels for plot
+y_label <- max(clone.df.d100$avidity_neg_log10_b, na.rm = TRUE) * 1.05
+median <- clone.df.d100$avidity_neg_log10_b %>% median
+
+# plot
+clone.df.d100 %>%
+  ggplot(aes(x = fct_reorder(Clone_Behavior, avidity_neg_log10_b))) + 
+  geom_hline(yintercept = median, linetype = "dashed") +
+  geom_boxplot(outlier.shape = NA, aes(y = avidity_neg_log10_b)) + 
+  geom_jitter(width = 0.1, size = 2, aes(color = Clone_Behavior, y = avidity_neg_log10_b)) +
+  geom_text(data = mw_results_clones,
+            aes(x = Clone_Behavior, y = y_label, label = p_label)) +
+  labs(y = "Avidity: -Log10(b)", x = element_blank()) +
+  scale_color_manual(values = clone.pal) + 
+  plot.theme + 
+  theme(legend.position = "none") + 
+  coord_cartesian(clip = "off") +
+  theme(plot.margin = margin(t = 20, r = 10, b = 10, l = 10)) &
+  coord_flip()
+
+
+```
+
+# save rds
+```{r}
+saveRDS(object = so.assessed, file = paste0(outs, "/12_seuratobj_withavidity.rds"))
+```
+
+

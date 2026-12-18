@@ -1,0 +1,496 @@
+# packages
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse) 
+    library(Seurat)
+    library(RColorBrewer)
+    library(viridis)
+    library(cowplot)
+    library(data.table)
+    library(ggpubr)
+    library(ComplexHeatmap)
+    library(ggrepel)
+    library(circlize)
+    library(ggh4x)
+    library(readxl)
+    library(cowplot)
+  })
+
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Manuscripts/Chronic Memory Cell/Analysis - revision/fig 1 - scRNA:TCR analysis"
+outs <- paste0(path, "/01_scAnalysis/outs")
+
+
+```
+# plot aesthetics
+```{r}
+# palette
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem_1" = "#f8a523",
+  "Tem_2" = "#f6d13a",
+  "Tex-Term" = "#b31e0e",
+  "Tex-Int" = "#de311e",
+  "Tex-KLR" = "#E27E73",
+  "Tex-ISG" = "#a0a1d1",
+  "Tex-Prog" = "#a94d9a",
+  "Prolif" = "#e6af7c"
+  )
+
+grouppal <- c(
+  "Cl13 d21-26_Tex-Term" = "#b31e0e", 
+  "Cl13 d21-26_Tex-Int" = "#de311e", 
+  "Cl13 d21-26_Tex-KLR" = "#E27E73",
+  "Cl13 d21-26_Tex-Prog" = "#a0a1d1", 
+  "Cl13 d100+_Tem_1" = "#f8a523",
+  "Cl13 d100+_Tem_2" = "#f6d13a",
+  "Cl13 d100+_Tex-Prog" = "#a94d9a",
+  "Cl13 d100+_Tcm" = "#65c7ca", 
+  "Cl13 d100+_Tex-Term" = "#6e1f12",
+  "Arm_Tem_1" = "#e6af7c",
+  "Arm_Tem_2" = "#c98f5e",
+  "Arm_Tcm" = "#03509a"
+  )
+
+
+
+
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+
+plot.theme.box <- theme_cowplot() + theme(
+  plot.title = element_text(hjust = 0.5, face = "plain"),
+  axis.line = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 1),
+  plot.subtitle = element_text(hjust = 0.5, face = "plain")
+  )
+```
+
+# helper function --- remove genes
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+# helper function --- DEGs
+```{r}
+library(Seurat)
+library(dplyr)
+library(tibble)
+library(purrr)
+library(tidyr)
+
+#' DEGs of one ident vs. each other ident (and vs. all others pooled)
+#'
+#' @param obj          Seurat object
+#' @param ident.1      Group of interest
+#' @param group.by     Metadata column to use as idents (NULL = current Idents)
+#' @param assay        Assay for DE (default "RNA")
+#' @param features     Genes to test (e.g. vf.clean); NULL = all genes
+#' @param lfc          avg_log2FC cutoff (applied to |log2FC|)
+#' @param padj         p_val_adj cutoff
+#' @param min.pct      Min fraction expressing in either group
+#' @param min.cells    Skip comparisons where either group has fewer cells
+#' @param test.use     Test passed to FindMarkers
+#' @param include.rest Also run ident.1 vs. all other cells pooled
+#' @return list: all (every tested gene, long), deg (filtered DEGs, long),
+#'         summary (counts per comparison),
+#'         mat (gene x comparison matrix of +1/-1/0 for UpSet/heatmap),
+#'         consistent (genes DE in the same direction in every pairwise comparison)
+compare_degs <- function(obj,
+                         ident.1      = "Cl13 d100+_Tcm",
+                         group.by     = NULL,
+                         assay        = "RNA",
+                         features     = NULL,
+                         lfc          = 0.25,
+                         padj         = 0.01,
+                         min.pct      = 0.1,
+                         min.cells    = 10,
+                         test.use     = "wilcox",
+                         include.rest = TRUE) {
+
+  if (!is.null(group.by)) Idents(obj) <- group.by
+  DefaultAssay(obj) <- assay
+
+  # restrict to features present in the assay, report any dropped
+  if (!is.null(features)) {
+    features  <- unique(features)
+    missing_f <- setdiff(features, rownames(obj[[assay]]))
+    if (length(missing_f)) {
+      message(length(missing_f), " of ", length(features),
+              " features not found in assay '", assay, "' and were dropped")
+    }
+    features <- intersect(features, rownames(obj[[assay]]))
+    stopifnot("No features left to test" = length(features) > 0)
+  }
+
+  tab <- table(Idents(obj))
+  stopifnot("ident.1 not found in Idents" = ident.1 %in% names(tab))
+  others <- setdiff(names(tab), ident.1)
+
+  # drop comparisons with too few cells
+  too_small <- names(tab)[tab < min.cells]
+  if (ident.1 %in% too_small) stop("ident.1 has < min.cells cells")
+  if (length(intersect(others, too_small)) > 0) {
+    message("Skipping (n < ", min.cells, "): ",
+            paste(intersect(others, too_small), collapse = ", "))
+    others <- setdiff(others, too_small)
+  }
+
+  run_de <- function(ident.2, label) {
+    message("Running: ", ident.1, " vs. ", label)
+    res <- FindMarkers(obj,
+                       ident.1         = ident.1,
+                       ident.2         = ident.2,   # NULL = all other cells
+                       assay           = assay,
+                       features        = features,  # NULL = all genes
+                       test.use        = test.use,
+                       logfc.threshold = 0,         # filter ourselves below
+                       min.pct         = min.pct,
+                       only.pos        = FALSE,
+                       verbose         = FALSE)
+    res %>%
+      rownames_to_column("gene") %>%
+      mutate(comparison = label,
+             direction  = case_when(
+               avg_log2FC >  lfc & p_val_adj < padj ~ "Up in ident.1",
+               avg_log2FC < -lfc & p_val_adj < padj ~ "Down in ident.1",
+               TRUE ~ "NS"))
+  }
+
+  # pairwise vs. each other ident
+  all_res <- map(others, ~ run_de(.x, .x)) %>% bind_rows()
+
+  # pooled "rest"
+  if (include.rest) all_res <- bind_rows(all_res, run_de(NULL, "ALL_OTHERS"))
+
+  deg <- all_res %>% filter(direction != "NS")
+
+  # ---- summary table ----
+  all_comparisons <- unique(all_res$comparison)
+
+  summ <- deg %>%
+    count(comparison, direction) %>%
+    pivot_wider(names_from = direction, values_from = n, values_fill = 0) %>%
+    right_join(tibble(comparison = all_comparisons), by = "comparison")
+
+  # ensure both direction columns exist even if one is empty
+  for (col in c("Up in ident.1", "Down in ident.1")) {
+    if (!col %in% colnames(summ)) summ[[col]] <- 0L
+  }
+
+  summ <- summ %>%
+    mutate(across(c(`Up in ident.1`, `Down in ident.1`), ~ replace_na(.x, 0L))) %>%
+    mutate(n_cells_ident.1 = as.integer(tab[ident.1]),
+           n_cells_ident.2 = ifelse(comparison == "ALL_OTHERS",
+                                    sum(tab[others]),
+                                    as.integer(tab[comparison])),
+           total_DEGs      = `Up in ident.1` + `Down in ident.1`) %>%
+    select(comparison, n_cells_ident.1, n_cells_ident.2,
+           `Up in ident.1`, `Down in ident.1`, total_DEGs)
+
+  # ---- gene x comparison matrix (+1 up, -1 down, 0 NS), pairwise only ----
+  deg_pw <- deg %>% filter(comparison != "ALL_OTHERS")
+
+  if (nrow(deg_pw) > 0) {
+    mat <- deg_pw %>%
+      mutate(v = ifelse(direction == "Up in ident.1", 1L, -1L)) %>%
+      select(gene, comparison, v) %>%
+      pivot_wider(names_from = comparison, values_from = v, values_fill = 0L) %>%
+      column_to_rownames("gene") %>%
+      as.matrix()
+  } else {
+    mat <- matrix(0L, nrow = 0, ncol = 0)
+  }
+
+  # make sure every pairwise comparison has a column
+  missing_cols <- setdiff(others, colnames(mat))
+  if (length(missing_cols)) {
+    mat <- cbind(mat,
+                 matrix(0L, nrow(mat), length(missing_cols),
+                        dimnames = list(rownames(mat), missing_cols)))
+  }
+  mat <- mat[, others, drop = FALSE]
+
+  # ---- genes consistently up / down vs. EVERY other ident ----
+  consistent <- list(
+    up   = rownames(mat)[rowSums(mat ==  1) == ncol(mat)],
+    down = rownames(mat)[rowSums(mat == -1) == ncol(mat)]
+  )
+
+  list(all = all_res, deg = deg, summary = summ, mat = mat, consistent = consistent)
+}
+```
+
+# import so
+```{r}
+so <- readRDS(file.path(path, "99_SeuratObjects/CR119_RPCA_ClusteredSeruatObj_CR119andCR82_Gp33pos_clustersID.rds"))           
+
+DimPlot(so)
+
+DefaultAssay(so) <- "integrated"
+vf.clean <- VariableFeatures(so) %>% remove_genes(species = "mouse", tcr = T, ig = T, cell_cycle = T, mito = T, histone = T, ribosome = T)
+DefaultAssay(so) <- "RNA"
+```
+
+# add group_celltype metadata col 
+```{r}
+so@meta.data$group_celltype <- paste(so$Group, so$cell_cluster, sep = "_")
+so@meta.data$exp_rep <-  paste(so$orig.ident, so$REP, sep = "_")
+
+# select groups to test
+group_celltype_to_test <- c( "Cl13 d100+_Tcm", "Cl13 d100+_Tex-Prog", "Cl13 d100+_Tem_1", "Cl13 d100+_Tem_2", "Cl13 d100+_Tex-Term",
+                             "Arm_Tcm" , "Arm_Tem_1", "Arm_Tem_2",
+                             "Cl13 d21-26_Tex-Prog",  "Cl13 d21-26_Tex-KLR", "Cl13 d21-26_Tex-Int", "Cl13 d21-26_Tex-Term")
+
+
+so@meta.data$group_celltype %>% table
+
+# subset so 
+so@meta.data$keep <- "no"
+so@meta.data$keep[so@meta.data$group_celltype %in% c(group_celltype_to_test)] <- "yes"
+DimPlot(so, group.by = "keep")
+
+so.test <- subset(so, keep == "yes")
+DimPlot(so.test)
+so.test$group_celltype <- factor(so.test$group_celltype, levels = group_celltype_to_test)
+Idents(so.test) <- "group_celltype"
+DimPlot(so.test)
+DefaultAssay(so.test) <- "RNA"
+```
+
+# create exhaustion and memory module scores from the published CD8 T cell atlas (Daniel et al.)
+```{r}
+so.bence <- readRDS("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Resources/DanielEtAl_NatImmuno_scATAC_scRNAdata/1_DanielNatImmuno2021_SeurObj_Clustered.rds")
+
+# module scores are top genes from selected clusters vs all 
+so.bence$cell_cluster %>% table
+DefaultAssay(so.bence) <- "RNA"
+
+
+# memory module 
+cells.mem <- filter(so.bence@meta.data, cell_cluster == "Memory") %>% rownames()
+degs.mem <- FindMarkers(object = so.bence, ident.1 = cells.mem, assay = "RNA", only.pos = T) 
+
+mem.genes <- degs.mem %>%
+  filter(avg_log2FC > 0.25, p_val_adj < 0.01) %>%
+  filter(rownames(.) %in% remove_genes(rownames(.), species = "mouse")) %>%
+  arrange(desc(avg_log2FC)) %>% rownames()
+
+mem.genes
+
+# exhaustion module
+cells.exh <- filter(so.bence@meta.data, cell_cluster %in% c("ExhInt", "ExhKLR", "ExhProg", "ExhTerm")) %>% rownames()
+degs.exh <- FindMarkers(object = so.bence, ident.1 = cells.exh, assay = "RNA", only.pos = T) 
+
+exh.genes <- degs.exh %>%
+  filter(avg_log2FC > 0.25, p_val_adj < 0.01) %>%
+  filter(rownames(.) %in% remove_genes(rownames(.), species = "mouse")) %>%
+  arrange(desc(avg_log2FC)) %>% rownames()
+
+exh.genes
+
+# mem.genes %>% write.csv(file = file.path(outs, "Module_Mem_Bence.csv"))
+# exh.genes %>% write.csv(file = file.path(outs, "Module_EXH_Bence.csv"))
+```
+
+# add module scores
+```{r}
+# add module scores
+so.test <- AddModuleScore(
+  object   = so.test,
+  features = list(mem.genes, exh.genes),
+  name     = "ModScore",
+  assay    = "RNA",
+  seed     = 1
+)
+
+# AddModuleScore appends a number to the name: ModScore1, ModScore2
+# Rename to something meaningful
+so.test$mem.score <- so.test$ModScore1
+so.test$exh.score <- so.test$ModScore2
+so.test$ModScore1 <- NULL
+so.test$ModScore2 <- NULL
+
+VlnPlot(so.test, features = c("mem.score", "exh.score"), pt.size = 0) & rotate_x_text(90)
+
+```
+# plots for module scores
+```{r}
+ident.ref <- "Cl13 d100+_Tcm"
+feats     <- c("mem.score", "exh.score")
+
+df <- FetchData(so.test, vars = feats) %>%
+  mutate(ident = Idents(so.test)) %>%
+  pivot_longer(all_of(feats), names_to = "feature", values_to = "value") %>%
+  mutate(feature = factor(feature, levels = feats))
+
+# median of the reference ident, per feature
+ref_med <- df %>%
+  filter(ident == ident.ref) %>%
+  group_by(feature) %>%
+  summarise(med = median(value), .groups = "drop")
+
+
+df
+
+df %>% ggplot(aes(x = ident, y = value)) + 
+   geom_hline(data = ref_med, aes(yintercept = med), linetype = "dotted", color = "black") +
+  geom_violin(aes(fill = ident), show.legend = F, draw_quantiles = 0.5, scale = "width", color = "black") +
+  facet_wrap(~feature, scales = "free") + 
+  scale_fill_manual(values = grouppal) +
+  plot.theme + 
+  rotate_x_text(45) + 
+  force_panelsizes(cols = unit(3.5, "in"), rows = unit(2.1, "in")) 
+
+
+ggsave("05_vln_scores.pdf", width = 10, path = outs)
+
+```
+
+
+
+# find DEGs between cTcm and all others
+```{r}
+res <- compare_degs(so.test,
+                    ident.1  = "Cl13 d100+_Tcm",
+                    features = vf.clean,
+                    include.rest = FALSE)
+
+res$summary             # up/down DEG counts per comparison
+res$consistent$up       # up in Cl13 d100+_Tcm vs. every other ident
+res$consistent$down
+
+# res$deg %>% write.csv(file = file.path(outs, "DEGs_vs_cTcm.csv"))
+```
+# plot genes on heatmap -- Z-scores
+```{r}
+library(Seurat)
+library(dplyr)
+library(ComplexHeatmap)
+library(circlize)
+library(RColorBrewer)
+
+plot_gene_heatmap <- function(obj, genes,
+                              ident.ref = "Cl13 d100+_Tcm",
+                              assay = "RNA") {
+
+  genes  <- intersect(genes, rownames(obj[[assay]]))
+  idents <- c(ident.ref, setdiff(levels(Idents(obj)), ident.ref))
+  others <- idents[-1]
+
+  # mean log-normalized expression per ident (genes x idents), z-scored per gene
+  dat  <- GetAssayData(obj, assay = assay, layer = "data")[genes, , drop = FALSE]
+  expr <- sapply(idents, function(i)
+    Matrix::rowMeans(dat[, Idents(obj) == i, drop = FALSE]))
+  rownames(expr) <- genes
+  mat <- t(scale(t(expr)))
+  mat[is.nan(mat)] <- 0
+
+  # stars: ident.ref vs. each other ident, tested only on these genes
+  p <- do.call(cbind, lapply(others, function(i)
+    FindMarkers(obj, ident.1 = ident.ref, ident.2 = i, assay = assay,
+                features = genes, logfc.threshold = 0, min.pct = 0,
+                verbose = FALSE)[genes, "p_val_adj"]))
+  p[is.na(p)] <- 1
+  star_mat <- cbind("", ifelse(p < 1e-4, "***", ifelse(p < 1e-3, "**", ifelse(p < 1e-2, "*", ""))))
+  dimnames(star_mat) <- dimnames(mat)
+
+  Heatmap(mat,
+        name = "Z-score",
+        col = colorRamp2(seq(-2, 2, length.out = 9), rev(brewer.pal(9, "RdBu"))),
+        cluster_rows = FALSE, cluster_columns = FALSE,
+        column_names_rot = 90,
+        row_names_gp = gpar(fontface = "italic"),
+        cell_fun = function(j, i, x, y, w, h, fill)
+          grid.text(star_mat[i, j], x, y - unit(0.5, "mm"),
+                    gp = gpar(fontsize = 10)),
+        width = unit(3.5, "in"), height = unit(1, "in"), border = TRUE)
+}
+
+
+
+
+draw(plot_gene_heatmap(so.test, c("Tcf7", "Ccr7", "Ltb", "Il7r")))
+draw(plot_gene_heatmap(so.test, c("Tox", "Pdcd1", "Tigit", "Lag3")))
+```
+
+
+# plot genes on heatmap -- FC
+```{r}
+library(Seurat)
+library(dplyr)
+library(ComplexHeatmap)
+library(circlize)
+library(RColorBrewer)
+
+plot_lfc_heatmap <- function(obj, genes,
+                             ident.ref = "Cl13 d100+_Tcm",
+                             assay = "RNA") {
+
+  genes  <- intersect(genes, rownames(obj[[assay]]))
+  others <- setdiff(levels(Idents(obj)), ident.ref)
+
+  # each ident vs. reference: positive log2FC = higher than reference
+  res <- lapply(others, function(i)
+    FindMarkers(obj, ident.1 = i, ident.2 = ident.ref, assay = assay,
+                features = genes, logfc.threshold = 0, min.pct = 0,
+                verbose = FALSE)[genes, c("avg_log2FC", "p_val_adj")])
+
+  lfc <- sapply(res, `[[`, "avg_log2FC")
+  p   <- sapply(res, `[[`, "p_val_adj")
+  lfc[is.na(lfc)] <- 0   # gene not expressed in either group
+  p[is.na(p)]     <- 1
+  dimnames(lfc) <- dimnames(p) <- list(genes, others)
+
+  # add reference column back: log2FC = 0 (white), no stars
+  lfc <- cbind(setNames(rep(0, length(genes)), genes), lfc)
+  p   <- cbind(setNames(rep(1, length(genes)), genes), p)
+  colnames(lfc)[1] <- colnames(p)[1] <- ident.ref
+
+  star_mat <- ifelse(p < 1e-4, "***", ifelse(p < 1e-3, "**", ifelse(p < 1e-2, "*", "")))
+
+  Heatmap(lfc,
+          name = paste0("log2FC\nvs. ", ident.ref),
+          col = colorRamp2(seq(-2, 2, length.out = 9), rev(brewer.pal(9, "RdBu"))),
+          cluster_rows = FALSE, cluster_columns = FALSE,
+          column_names_rot = 90,
+          row_names_gp = gpar(fontface = "italic"),
+          cell_fun = function(j, i, x, y, w, h, fill)
+            grid.text(star_mat[i, j], x, y - unit(0.5, "mm"),
+                      gp = gpar(fontsize = 14)),
+         width = unit(3.5, "in"), height = unit(1, "in"), border = TRUE)
+}
+
+## plot
+plot_lfc_heatmap(so.test, c("Tcf7", "Il7r", "Ccr7", "Ltb"))
+plot_lfc_heatmap(so.test, c("Tox", "Pdcd1", "Tigit", "Lag3"))
+```

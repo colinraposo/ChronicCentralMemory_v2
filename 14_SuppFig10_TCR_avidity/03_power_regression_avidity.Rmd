@@ -1,0 +1,362 @@
+# load packages and set plot aesthetics
+```{r}
+library(tidyverse)
+library(ggpubr)
+library(readxl)
+library(cowplot)
+library(broom)
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), 
+                                      strip.background = element_rect(fill = "transparent"), strip.text = element_text(size = 14))
+
+clono.pal <- c("P14" = "red", "OT1" = "blue")
+
+outs <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR179\ -\ Library\ Prep\ of\ RP-Pool1/analysis/outs"
+```
+
+# helper functions
+```{r}
+# rename clonotypes
+rename_clonotypes <- function(x) {
+  case_when(
+    str_detect(x, "^CR\\d+_merged_clonotype_") ~
+      str_replace(x,
+                  "^CR(\\d+)_merged_clonotype_(\\d+)$",
+                  "TCR\\1.\\2"),
+    str_detect(x, "^controls_") ~
+      str_remove(x, "^controls_"),
+    TRUE ~ x
+  )
+}
+
+# Fit a power curve: y = a * x^b with this function
+fit_power_curve <- function(df) {
+  x <- df$gp33
+  y <- df$response
+  
+  # Remove any zero or negative values for log transformation
+  valid_idx <- x > 0 & y > 0
+  x_valid <- x[valid_idx]
+  y_valid <- y[valid_idx]
+  
+  # Need at least 3 points to fit
+  if (length(x_valid) < 3) {
+    return(NULL)
+  }
+  
+  # Try log method for starting values
+  tryCatch({
+    log_model <- lm(log(y_valid) ~ log(x_valid))
+    a_start <- exp(coef(log_model)[1])
+    b_start <- coef(log_model)[2]
+    
+    # Fit NLS model
+    nls_model <- nls(y_valid ~ a * x_valid^b, 
+                     start = list(a = a_start, b = b_start),
+                     control = nls.control(maxiter = 100))
+    
+    # Calculate R-squared
+    ss_res <- sum((y_valid - predict(nls_model))^2)
+    ss_tot <- sum((y_valid - mean(y_valid))^2)
+    r_squared <- 1 - (ss_res / ss_tot)
+    
+    # Return coefficients and fit statistics
+    return(data.frame(
+      a = coef(nls_model)["a"],
+      b = coef(nls_model)["b"],
+      r_squared = r_squared,
+      n_points = length(x_valid)
+    ))
+  }, error = function(e) {
+    return(NULL)
+  })
+}
+```
+
+# create clones.meta with cdr3s_nt information and IC50 from arrayed flow experiment
+```{r}
+# read individual lists of TCRs
+CR120.clonotypes <- 
+  read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR120.csv") %>% mutate(clonotype_id = paste0("CR120_", clonotype_id))
+
+CR119.clonotypes <- 
+  read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR119.csv") %>% mutate(clonotype_id = paste0("CR119_", clonotype_id))
+
+CR082.clonotypes <- 
+  read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR82.csv") %>% mutate(clonotype_id = paste0("CR082_", clonotype_id))
+
+ctrl.clonotypes <- 
+  read_csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/TCR\ cloning/25.04.22\ -\ Rootpath\ GP33\ TCR\ pool/sequences_for_rootpath_cr/consensus_annot_CR82.csv") %>% mutate(clonotype_id = paste0("CR082_", clonotype_id))
+
+temp <- 
+  rbind(CR120.clonotypes, CR119.clonotypes, CR082.clonotypes)
+
+# convert clonotype to seurat format
+clones.meta <- temp %>% dplyr::select(clonotype_id, chain, cdr3_nt) %>% pivot_wider(names_from = chain, values_from = cdr3_nt) %>%
+  mutate(cdr3s_nt = paste0("TRB:",TRB, ";TRA:", TRA)) %>% dplyr::select(-c(TRB,TRA)) %>% rename("clonotype" = "clonotype_id")
+
+clones.meta
+
+# read in arrayed data from CR137
+cr137.data <- read.csv("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR137\ -\ Analysis\ of\ SM53\ -\ Testing\ TCR\ avidity\ with\ higher\ Gp33\ cone/IC50s\ -\ with\ IDs.csv") %>% 
+  dplyr::select(arrayed_IC50 = IC50, cdr3s_nt, original_ID = Original.id) %>% 
+  filter(arrayed_IC50 < 1) # select only clonotypes that were calculatable
+
+# add in an ID column to select only the clones in CR137
+clones.meta <- clones.meta %>% mutate(test_clone = ifelse(cdr3s_nt %in% cr137.data$cdr3s_nt, T, F)) %>%
+  mutate(clonotype = rename_clonotypes(clonotype))
+
+
+# append control clones as well
+ctrls.meta <- data.frame(
+  clonotype = c("OT1", "P14"),
+  cdr3s_nt = c("OT-1", "P14"), 
+  test_clone = c(T, T))
+
+clones.meta
+ctrls.meta
+
+clones.meta <- rbind(ctrls.meta, clones.meta)
+
+clones.meta <- clones.meta %>% left_join(cr137.data, by = 'cdr3s_nt')
+clones.meta %>% head()
+
+# make a vector of clones to test for future plotting
+test.clones <- clones.meta$clonotype[clones.meta$test_clone == T]
+
+```
+
+# read in counts for each sample
+```{r}
+# list paths
+dir_path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR179\ -\ Library\ Prep\ of\ RP-Pool1/count_data/03_counts_initialseq"
+count.csvs <- list.files(path = dir_path, pattern = "\\.csv$",full.names = TRUE)
+
+# read in counts
+counts <- lapply(count.csvs, function(f) {
+  df <- read.csv(f, stringsAsFactors = FALSE)
+  df$Sample_ID <- basename(f) %>% substr(8,9) %>% toupper()
+  df
+})
+
+# filter uncategorized convert to cpm, collapse to dataframe
+cpm <- counts %>% lapply( function(df){
+  df <- filter(df, clonotype != "uncategorized") # remove uncategorized
+  df <- mutate(df, cpm = 1e6*count/sum(count)) # convert to cpm
+  return(df)
+})
+  
+counts.df <- do.call(rbind, cpm)
+
+# append metadata
+meta.df <- read_xlsx("/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR179\ -\ Library\ Prep\ of\ RP-Pool1/flow_analysis/flowresults.xlsx")
+meta.df <- meta.df %>% mutate(Sample_ID = toupper(Sample_ID), GP33 = as.numeric(GP33))
+head(meta.df)
+
+counts.df <- merge(counts.df, meta.df) %>% 
+  mutate(clonotype = rename_clonotypes(clonotype))
+
+head(counts.df)
+```
+
+# filter the count dataframe and calculate response
+```{r}
+# filter out counts less than 100 cpm
+counts.filtered <- counts.df %>% filter(!cpm < 100) 
+
+# create background distribution
+input.df <- counts.filtered %>%
+  filter(Stim == "Input (no DCs no peptide)") %>%
+  dplyr::select(clonotype, Experiment, input_cpm = cpm)
+
+# plot clones in the input
+input.df %>% pivot_wider(names_from = Experiment, values_from = input_cpm, values_fill = 0) %>%
+  ggplot(aes(x = SM074, y = SM076)) + 
+  geom_point(aes(color = clonotype)) + 
+  scale_color_manual(values = clono.pal) + 
+  scale_y_log10() + scale_x_log10() + 
+  plot.theme + 
+  labs(x = "CPM - Experiment 1", y = "CPM - Experiment 2", title = "Input Library") + stat_cor()
+
+
+
+input.df <- input.df %>%
+  group_by(clonotype) %>%
+  filter(n() == 2) %>% # filter only clones in both replicates
+  summarise(input_cpm = mean(input_cpm)) %>%
+  ungroup()
+
+# select in clones with reads for all gp33 concentrations in  both replicates
+counts.filtered.2 <- counts.filtered %>% filter(clonotype %in% input.df$clonotype) %>%
+  group_by(clonotype) %>% filter(n() == 18) %>% ungroup()
+
+counts.filtered.2
+
+# calculate response (enrichment over background * % GFP+)
+respd.df <- counts.filtered.2 %>%
+  filter(!is.na(GP33), clonotype %in% input.df$clonotype) %>%
+  left_join(input.df, by = "clonotype") %>%
+  mutate(
+    rel_enrichment = cpm / input_cpm, # calculate enrichment over input
+    response = rel_enrichment * (`Percent GFP` / 100)) # enrichment * GFP frequency
+
+respd.df <- respd.df %>% dplyr::select(clonotype, cpm, gp33 = GP33, response)
+
+respd.df
+
+# Add background subtraction define background as 2 sd above minimum gp33 concentration
+bg.df <- respd.df %>% filter(gp33 == 1.92e-09) %>%   #dataframe holding background values
+  group_by(clonotype) %>% 
+  summarise(min = mean(response), sd = sd(response), bg = min+2*sd)
+
+clonotypes.background <- respd.df %>% filter(gp33 == 0.000192) %>%  # dataframe determining the clones above bg
+  dplyr::select(clonotype, response) %>% 
+  group_by(clonotype) %>% summarise(response = mean(response)) %>% 
+  merge(bg.df) %>%
+  mutate(background = ifelse(response > bg, "above LOD", "below LOD")) 
+
+respd.df <- merge(respd.df,  ### add background info to response respd.df
+                  dplyr::select(clonotypes.background, clonotype, background, bg_resp = min)) %>% ungroup()
+
+respd.df
+
+respd.df <- respd.df %>%  # subtract background of clone from response
+  mutate(response = response - bg_resp)  %>% 
+  mutate(response = ifelse(response < 0, 0, response)) 
+
+```
+
+# plot response of all clones
+```{r}
+# plot all clones
+mean.df <- respd.df %>% 
+  group_by(clonotype, gp33) %>% summarise(sd = sd(response), response = mean(response)) %>%
+  mutate(clonotype_renamed = rename_clonotypes(clonotype))
+  
+
+ggplot() + 
+  geom_line(data = mean.df, aes(x = log10(gp33), y = response, group = clonotype), alpha = 0.5, color = 'grey70') +
+  geom_errorbar(data = filter(mean.df, clonotype %in% names(clono.pal)), width = 0.1,
+                aes(x = log10(gp33), y = response, ymin = response, ymax = response + sd, color = clonotype_renamed)) +
+  geom_line(data = filter(mean.df, clonotype %in% names(clono.pal)), aes(x = log10(gp33), y = response, group = clonotype, color = clonotype_renamed)) +
+  geom_point(data = filter(mean.df, clonotype %in% names(clono.pal)), aes(x = log10(gp33), y = response, color = clonotype_renamed), size = 2) +
+  plot.theme +
+  scale_color_manual(values = clono.pal, name = "Clonotype") + 
+  labs(x = "Log10 (GP33 Concentration, M)", y = "Normalized Response")
+
+ggsave("07_AllTcrsCurves.pdf", path = outs, width = 5.3, height = 3.5)
+```
+
+# fit power curves to all clonotypes
+```{r}
+# Fit power curves for all clonotypes
+results <- respd.df %>%
+  group_by(clonotype, background) %>%
+  do({
+    fit_result <- fit_power_curve(.)
+    if (!is.null(fit_result)) fit_result else data.frame()
+  }) %>%
+  ungroup() 
+
+# Plot all clonotypes from arrayed with their fitted curves  ======================================
+plot.resp <- respd.df %>% filter(clonotype %in% test.clones)
+plot.results <- results  %>% filter(clonotype %in% test.clones)
+
+
+ggplot(plot.resp, aes(x = log10(gp33), y = response)) +
+  geom_line(data = plot.resp %>%
+              left_join(plot.results, by = "clonotype") %>%
+              filter(!is.na(a)) %>%
+              mutate(fitted = a * gp33^b),
+            aes(y = fitted), size = 1, color = "red") +
+  geom_point() +
+  scale_y_continuous(limits = c(0,0.3)) +
+  facet_wrap(~clonotype, scales = "free") +
+  geom_text(data = plot.results, 
+            aes(label = sprintf("y = %.3f * x^%.3f\nR² = %.3f", a, b, r_squared)),
+            x = log10(1.3e-9), y = 0.3, hjust = 0, vjust = 1, size = 3, inherit.aes = FALSE)  +
+  plot.theme +
+  labs(x = "Log10 (GP33 concentration, M)", y = "Response")
+
+
+```
+
+# compare arrayed to pooled data
+```{r}
+
+# Plot clonotypes that were plotted from arrayed dataset ======================================
+clono.pal.2 <- c( "TCR - 119H" = "#FB02FF","TCR - 82A" = "#118002", "TCR - 119C" = "#0F80FF")
+
+test.clones.2 <- clones.meta$clonotype[clones.meta$original_ID %in% c("TCR - 82A", "TCR - 119H", "TCR - 119C")]
+
+plot.resp <- respd.df %>% filter(clonotype %in% test.clones.2) %>%
+  mutate(clonotype = case_when(
+    clonotype == 'TCR119.2228' ~ "TCR - 119C", 
+    clonotype == 'TCR119.715' ~ "TCR - 119H", 
+    clonotype == 'TCR082.1803' ~ "TCR - 82A"
+  )) %>% mutate(clonotype = factor(clonotype, levels = names(clono.pal.2)))
+
+plot.resp
+
+plot.results <- results  %>% filter(clonotype %in% test.clones.2) %>%
+  mutate(clonotype = case_when(
+    clonotype == 'TCR119.2228' ~ "TCR - 119C", 
+    clonotype == 'TCR119.715' ~ "TCR - 119H", 
+    clonotype == 'TCR082.1803' ~ "TCR - 82A"
+  )) %>% mutate(clonotype = factor(clonotype, levels = names(clono.pal.2)))
+
+ggplot(plot.resp, aes(x = log10(gp33), y = response)) +
+  geom_line(data = plot.resp %>%
+              left_join(plot.results, by = "clonotype") %>%
+              filter(!is.na(a)) %>%
+              mutate(fitted = a * gp33^b),
+            aes(y = fitted, color = clonotype), size = 1) +
+  geom_point(aes(color = clonotype)) +
+  facet_wrap(~clonotype, scales = "free") +
+  geom_text(data = plot.results, 
+            aes(label = sprintf("y = %.3f * x^%.3f\nR² = %.3f", a, b, r_squared)),
+            x = log10(1e-9), y = 0.1, 
+            hjust = 0, vjust = 1, size = 3, inherit.aes = FALSE)  +
+  plot.theme +
+  labs(x = "Log10 (GP33 concentration, M)", y = "Response") +
+  theme(legend.position = "none") +
+  scale_color_manual(values = clono.pal.2)
+
+
+# correlated to arrayed IC50 data  ======================================
+summary <- 
+  inner_join(results, clones.meta) %>% 
+  filter(clonotype %in% test.clones)
+
+
+summary %>% filter(r_squared > 0.7) %>%
+  ggplot(aes(x = -log10(arrayed_IC50), y = -log10(b))) + 
+  geom_smooth(method = "lm", color = "red", linetype = "dashed") + 
+  geom_point(size = 2, color = "black") +
+  plot.theme + stat_cor() +
+  labs(x = "Arrayed Avidity: -Log10(IC50)", y = "Pooled Avidity: -Log10(b)", title = "Arrayed vs Pooled TCR Avidity")
+
+
+```
+
+# plot out all clones
+```{r}
+results <- results %>% 
+  mutate(b_filtered = ifelse(r_squared > 0.7 & background == "above LOD", b, 0.9))
+
+# plot all clonotypes
+results %>%  ggplot(aes(x = fct_reorder(clonotype, b_filtered), y = -log10(b_filtered), fill = clonotype)) + 
+  geom_col() + scale_fill_manual(values = clono.pal) + 
+  plot.theme + 
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) + 
+  labs(x = "Clonotypes", y = "Avidity: -Log10(b)", title = "All Clonotypes") + 
+  geom_hline(yintercept = 0.1, linetype = "dashed") + 
+  scale_y_continuous(expand = expansion(mult = c(0,0.1))) 
+
+
+```
+# write csv for avidity data
+```{r}
+results %>% merge(clones.meta) %>% mutate(avidity = ifelse(b_filtered == 0.9, NA, -log10(b_filtered))) %>% write.csv(file = paste0(outs, "/07_powerregressionavidity.csv"))
+```
+

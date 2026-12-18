@@ -1,0 +1,282 @@
+# load libraries
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(readxl)
+  library(viridis)
+  library(ComplexHeatmap)
+  library(cowplot)
+  library(RColorBrewer)
+  library(ggpubr)
+  library(ggh4x)
+  library(patchwork)
+
+})
+```
+
+# plot aesthetics
+```{r}
+pop.pal <-  c(
+  "Tcm" = "#65c7ca", 
+  "Tem_1" = "#f8a523" ,
+  "Tem_2" = "#f6d13a", 
+  "Tex-Term" = "#b31e0e", 
+  "Tex-Prog" = "#a94d9a"
+  )
+
+clusterpal <-  c(
+  "Tcm Bias" = "#65C7CA",
+  "Tex-Prog Bias" = "#A94D9A",
+  "Divergent" = "#e6af7c",
+  "Tem_1 Bias" = "#f8a523" ,
+  "Tem_2 Bias" = "#f6d13a", 
+  "Tem 1 Bias" = "#f8a523" ,
+  "Tem 2 Bias" = "#f6d13a", 
+  "Tex-Term Bias" = "#b31e0e")
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), 
+                                      strip.background = element_rect(fill = "transparent"), strip.text = element_text(size = 14),)
+
+outs <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Manuscripts/Chronic Memory Cell/Analysis - revision/fig. 3 - clones/outs"
+
+```
+
+# read in bulk TCR-seq data
+```{r}
+# filepaths
+path <- '/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR43\ -\ Longitudinal\ bTCR\ Cl13/CR43_bulkTCRseq_data'
+files <- list.files(path, pattern = "\\.tsv$")
+
+# create list of all data
+tcr_data <- lapply(files, function(filename) {
+  read_tsv(paste(path, filename, sep = "/")) %>%
+  return()
+})
+
+# combine entire list into a single dataframe
+tcr_data <- do.call(rbind, tcr_data)
+head(tcr_data)
+
+# clean tcr data -> only in frame TCRs
+tcr_clean <- tcr_data %>% 
+  subset(frame_type == "In") %>%
+  dplyr::select(c("sample_name" ,"rearrangement", "amino_acid" ,"templates"))
+
+colnames(tcr_clean) <- c("SampleID","NucleotideSeq","AminoAcidSeq","Count")
+
+# append sample info
+metadata <- read_excel(path = "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR43 - Longitudinal bTCR Cl13/CR43_samples.xlsx") 
+colnames(metadata) <- c("Group","Tet","Pop","SampleName","SampleID","TotalSortedCells", "Percent of Tet" , "Adj Cell Number", "productive_reads", "Read per Cell" , "Mult_Factor")
+
+# merge metadata and the reads
+tcr.df <- merge(tcr_clean, metadata, by = "SampleID")
+
+# normalize read count based on multiplication factor (ratio of reads to cells - calculated in excel to determine)
+## Norm_count is the total number of cells in a clone
+tcr.df$Norm_Count <- tcr.df$Mult_Factor * tcr.df$Count
+
+
+# change cell subset names
+### our original sorting called these based on Exhaustion phenotype, before better characterization
+tcr.df <- tcr.df %>% mutate(Pop = ifelse(Pop == "Tex-KLR", "Tem_1", Pop)) %>% mutate(Pop = ifelse(Pop == "Tex-Int", "Tem_2", Pop)) 
+
+tcr.df$SampleName %>% table
+tcr.df$Pop %>% table
+
+
+```
+# clonal clustering of spleen clones from 100+ dpi (GP33 and GP276 together)
+```{r}
+# isolate only spleen d100 clones 
+spl.df <- filter(tcr.df, Group == "SPL")
+
+# fetch only data needed to perform clonal clustering
+hm.df <- spl.df %>% select(NucleotideSeq, Pop, Count, Norm_Count, Tet)
+
+# get dataframe of expanded clones and their clone size
+exp.clones <- hm.df %>% group_by(NucleotideSeq, Tet) %>% mutate(CloneSize = sum(Count), Norm_Count = sum(Norm_Count)) %>% 
+  select(NucleotideSeq, CloneSize, Norm_Count) %>% 
+  filter(CloneSize > 3) %>%   
+  group_by(Tet, NucleotideSeq) %>% summarise(CloneSize = mean(CloneSize), Norm_Count = mean(Norm_Count))
+
+# check number of clones 
+gp33.clones <- exp.clones$NucleotideSeq[exp.clones$Tet == "GP33"]
+gp276.clones <- exp.clones$NucleotideSeq[exp.clones$Tet == "GP276"]
+
+length(gp33.clones)
+length(gp276.clones)
+intersect(gp33.clones, gp276.clones) # ensure there are no overlapping clones
+
+# filter by expanded clones
+hm.df <- filter(hm.df, NucleotideSeq %in% exp.clones$NucleotideSeq)
+
+# pivot data  frame wide to cluster
+hm.df <- hm.df %>% ungroup() %>% group_by(NucleotideSeq, Tet) %>% mutate(Prop = Norm_Count / sum(Norm_Count)) %>% 
+  select(-Norm_Count) %>% pivot_wider(id_cols = c(NucleotideSeq, Tet), values_from = Prop, names_from = Pop) 
+hm.df[is.na(hm.df)] <- 0
+
+# add in clone size
+hm.df <- merge(select(ungroup(hm.df) , -Tet), exp.clones, by = "NucleotideSeq") # remove tet from one so we don't get a duplicate
+
+# cluster clones based on clone proportions
+set.seed(292)
+clusters <- kmeans(hm.df[, c(2:6)], centers = 6, nstart = 10)
+hm.df$Clone_Behavior <- clusters$cluster
+
+# rename clusters
+hm.df$Clone_Behavior[hm.df$Clone_Behavior == "1"] <- "Tem 1 Bias"
+hm.df$Clone_Behavior[hm.df$Clone_Behavior == "2"] <- "Tcm Bias"
+hm.df$Clone_Behavior[hm.df$Clone_Behavior == "3"] <- "Tex-Term Bias"
+hm.df$Clone_Behavior[hm.df$Clone_Behavior == "4"] <- "Tem 2 Bias"
+hm.df$Clone_Behavior[hm.df$Clone_Behavior == "5"] <- "Tex-Prog Bias"
+hm.df$Clone_Behavior[hm.df$Clone_Behavior == "6"] <- "Divergent"
+
+
+# plot heatmap 
+tet.pal <- c("GP33" = "#2A9D8F", "GP276" = "#E76F51")
+
+sort.annot <- columnAnnotation(` ` = colnames(hm.df[, 2:6]), col = list(` ` = pop.pal),
+                               show_legend = F, annotation_height = unit(1, "cm"))
+
+clone.annot <- rowAnnotation(
+  Tet  = hm.df$Tet,
+  Size = anno_barplot(baseline = "min" , log2(hm.df$Norm_Count / sum(hm.df$Norm_Count))),
+  col = list(Tet = tet.pal),
+  annotation_name_rot = 90, 
+  annotation_label = c(Tet = "Tet", Size = "Log2 Clone Proportion"))
+
+hm.prop <- hm.df[, 2:6] %>%
+  Heatmap(col = brewer.pal(9, "Purples"), name = "Frac of Clone",
+          right_annotation = clone.annot, top_annotation = sort.annot,
+          show_row_dend = F, show_column_dend = T, border = T,
+          row_split = hm.df$Clone_Behavior, row_title_rot = 0,
+          column_title = paste("n =", nrow(hm.df), "Clones >3 Cells"),
+          height = unit(5, "cm"), width = unit(5, "cm"), column_dend_height = unit(0.2, "cm"))
+
+
+hm.prop
+
+count(hm.df, Clone_Behavior, Tet) %>% 
+  ggplot(aes(y = fct_reorder(Clone_Behavior, n), x = n, fill = Clone_Behavior)) + 
+  geom_col() + 
+  plot.theme + scale_fill_manual(values = clusterpal) +
+  facet_wrap(~Tet, scales = "free") + 
+  labs(x= "Number of Clones", y = "Clone Behavior") + theme(legend.position = "none") + 
+  scale_x_continuous(expand = expansion(mult = c(0, 0.2)))
+
+
+hm.df %>% count(Tet)
+hm.df %>% count(Clone_Behavior)
+
+hm.df %>% group_by(Clone_Behavior) %>% summarize(Tcm = median(Tcm))
+
+```
+# detection of GP33+ clones in peripheral blood 
+```{r}
+# day 28 data 
+pb.df <- tcr.df %>% filter(Group == "d28") %>% 
+  group_by(NucleotideSeq, Tet) %>% summarise(d28_count = sum(Norm_Count)) 
+
+# counts from each behavior detected
+hm.df %>% mutate(d28 = ifelse(NucleotideSeq %in% pb.df$NucleotideSeq, "Detected", "ND")) %>% ungroup() %>%
+  dplyr::count(Clone_Behavior, d28)
+
+
+longitduinal.df <- hm.df %>% filter(Tet == "GP33") %>% full_join(pb.df) %>%
+  mutate(across(c(d28_count, CloneSize), ~ ifelse(is.na(.x), 0, .x))) %>% 
+  mutate(d28_detection = ifelse(d28_count > 0, 1,0))
+
+# fraction of each clonal behavior detected at day 28
+p1 <- longitduinal.df %>% 
+  dplyr::count(Clone_Behavior, d28_detection) %>% group_by(Clone_Behavior) %>%
+  filter(!is.na(Clone_Behavior)) %>%
+  mutate(n = n/sum(n)) %>% 
+  filter(d28_detection == 1) %>%
+  ggplot(aes(x = fct_reorder(Clone_Behavior, n), y = n*100 , fill = Clone_Behavior)) + 
+    geom_col(show.legend = F) +
+    plot.theme +
+    scale_y_continuous(expand = expansion(mult = c(0.0, 0.05))) + 
+    labs(x = "Clone Behavior 100+ dpi", y = "% Detected in Blood 28 dpi") + 
+    scale_fill_manual(values = clusterpal)  + 
+    rotate_x_text(45) +
+    force_panelsizes(rows = unit(2.4, "in"), cols = unit(1.3, "in")) 
+
+p1
+
+
+# correlation of clone size at 28 and 100+ dpi- use all clones not just expanded clones
+long.sizes.df <- spl.df %>% ungroup %>% filter(Tet == "GP33") %>%
+  group_by(NucleotideSeq, Tet) %>% summarise(d100_count = sum(Norm_Count)) %>% 
+  left_join(pb.df) %>% 
+  mutate(across(c(d28_count, d100_count), ~ ifelse(is.na(.x), 0, .x)))
+
+p2 <-  long.sizes.df %>%  
+  mutate(d28_count = ifelse(d28_count == 0, 0.8, d28_count),
+         d100_count = ifelse(d100_count == 0, 0.8, d100_count)) %>% 
+  ggplot(aes(x = d28_count, y = d100_count)) + 
+  geom_smooth(method = "lm", color = 'red', fill = 'red', linetype = "dashed") +
+  geom_point(size = 1, alpha = 0.5) +
+      labs(x = "28 dpi Clone Size (Blood)", y = "100+ dpi Clone Size (Spleen)") + 
+  stat_cor() + 
+  scale_y_log10() + scale_x_log10() +
+  scale_color_manual(values = clusterpal) + 
+  plot.theme +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2.4, "in")) 
+
+p2 
+
+# use logistic regression to determine impact of clone size on prob of detection
+library(broom)
+
+model <- glm(d28_detection ~ Clone_Behavior+CloneSize, data = longitduinal.df, family = "binomial")
+summary(model)
+
+# Tidy the model output, exponentiate coefficients to get odds ratios, add sig p values
+tidy_model <- tidy(model, conf.int = TRUE, exponentiate = TRUE)
+write.csv(tidy_model, file = paste0(outs, "/logisticreg.csv"))
+
+tidy_model <- tidy_model %>% mutate(p.sig = ifelse(p.value < 0.05, p.value, NA))
+
+ggplot(tidy_model, aes(x = term, y = estimate)) +
+  geom_point(size = 3, color = 'grey60') +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.2, color = 'grey60') +
+  plot.theme +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "black") +
+  coord_flip() +
+  geom_text(aes(label = round(p.sig, digits = 3)), vjust = .8) +
+  labs(y = "Odds Ratio of Blood Detection", x = "Predictor") 
+
+# Get range of CloneSize
+clone_size_seq <- seq(min(longitduinal.df$CloneSize), max(longitduinal.df$CloneSize), length.out = 100)
+
+# Get unique behavior categories
+behavior_levels <- unique(longitduinal.df$Clone_Behavior)
+
+# Create prediction grid
+newdata <- expand.grid(CloneSize = clone_size_seq, 
+                       Clone_Behavior = behavior_levels)
+
+# Predict probabilities
+newdata$predicted_prob <- predict(model, newdata, type = "response")
+
+
+
+p3 <- ggplot(newdata, aes(x = CloneSize, y = predicted_prob, color = Clone_Behavior)) +
+  geom_line(size = 1) +
+  labs(title = element_blank(),
+       x = "Clone Size",
+       y = "Probability of 28 dpi Detection",
+       color = "Clone Behavior") +
+  plot.theme + scale_color_manual(values = clusterpal) + 
+  scale_x_log10() +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2.4, "in")) 
+
+p3 
+
+p1 + p2 + p3 + plot_layout(nrow = 1)
+ggsave("03_detectioninblood.pdf", path = outs, height = 4, width = 13)
+
+```
+
+
+

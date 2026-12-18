@@ -1,0 +1,311 @@
+---
+title: "01 - TRM integration (this study + Crowl et al)"
+output: html_document
+---
+
+# packages
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse)
+    library(Seurat)
+  })
+
+path <- "/home/colin/Trm_publicdata"
+path_trm <- path
+outs <- paste0(path_trm, "/outs")
+dir.create(outs, showWarnings = FALSE)
+dir.create(paste0(path_trm, "/seuratobjects"), showWarnings = FALSE)
+
+# RPCA integration takes ~45 min - the integrated object is saved as a checkpoint and re-used on later knits.
+# delete the checkpoint file (or set run_integration <- TRUE) to redo import -> integration from scratch
+checkpoint <- file.path(path_trm, "seuratobjects/01_TRM-integrated_RPCA-checkpoint.rds")
+run_integration <- !file.exists(checkpoint)
+```
+
+# labels
+```{r}
+# order of the split-by-group UMAP: this study (LCMV / timepoint), then Crowl et al (tissue)
+group_labels <- c("Cl13 d21-26" = "Cl13 chronic", "Cl13 d100+" = "Cl13 cleared", "Arm" = "Arm cleared")
+grouplevels <- c("Cl13 chronic", "Cl13 cleared", "Arm cleared",
+                 "Spleen", "Blood", "Liver", "Kidney", "Fat", "Salivary gland", "IEL")
+tissue_labels <- c(spl = "Spleen", bl = "Blood", liv = "Liver", kid = "Kidney",
+                   fat = "Fat", sg = "Salivary gland", IEL = "IEL")
+origlevels <- c("Tcm", "Tem_1", "Tem_2", "Tex-Prog", "Tex-Int", "Tex-ISG", "Tex-KLR", "Tex-Term", "Prolif")
+```
+
+# helper functions
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+# import
+```{r, eval=run_integration}
+# this study (CR119 + CR82, Gp33+)
+so.mine <- readRDS(file.path(path, "CR119_RPCA_ClusteredSeruatObj_CR119andCR82_Gp33pos_clustersID.rds"))
+
+# Crowl et al (GSE182275) - saved with an old version of Seurat, needs updating
+so.trm <- readRDS(file.path(path_trm, "Crowl2022_GSE182275_scRNA/GSE182275_seurat_object.rds"))
+so.trm <- UpdateSeuratObject(so.trm)
+
+so.mine
+so.trm
+```
+
+# harmonize datasets
+```{r, eval=run_integration}
+# rebuild both objects from raw counts so assay types / layers / normalization are identical,
+# and keep only genes detected in both datasets (Crowl is 14,464 genes vs 31,053 in ours)
+counts.mine <- LayerData(so.mine, assay = "RNA", layer = "counts")
+counts.trm  <- LayerData(so.trm,  assay = "RNA", layer = "counts")
+
+shared.genes <- intersect(rownames(counts.mine), rownames(counts.trm))
+length(shared.genes)
+
+# metadata: common columns across both datasets
+## dataset  = which study
+## sample   = biological sample (mouse / hashtag for ours, pooled tissue sample for Crowl)
+## batch    = unit used for RPCA (sequencing run / experiment)
+## split_group = timepoint / LCMV for ours, tissue for Crowl
+md.mine <- so.mine@meta.data %>%
+  transmute(dataset = "This study",
+            sample = paste(orig.ident, multiseq_class, sep = "_"),
+            batch = orig.ident,
+            split_group = Group,
+            orig_cell_cluster = cell_cluster)
+
+md.trm <- so.trm@meta.data %>%
+  transmute(dataset = "Crowl et al",
+            sample = paste0("Crowl_", sample),
+            batch = paste0("Crowl_", batch),
+            split_group = unname(tissue_labels[tissue]),
+            orig_cell_cluster = NA_character_)
+
+so.list <- list(
+  CreateSeuratObject(counts = counts.mine[shared.genes, ], meta.data = md.mine, project = "mine"),
+  CreateSeuratObject(counts = counts.trm[shared.genes, ],  meta.data = md.trm,  project = "crowl")
+)
+
+# one object per batch for RPCA (2 experiments from this study + 6 batches from Crowl)
+so.list <- lapply(so.list, function(x) SplitObject(x, split.by = "batch")) %>% unlist()
+sapply(so.list, ncol)
+
+rm(so.mine, so.trm, counts.mine, counts.trm); gc()
+```
+
+# pre-processing
+```{r, eval=run_integration}
+so.list <- lapply(so.list, function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, selection.method = "vst", nfeatures = 2000)
+  return(x)
+})
+```
+
+# integration workflow
+```{r, eval=run_integration}
+# doing integration via RPCA - best for datasets with large sets of cells that don't overlap
+
+## find overlapping features
+### remove TCR genes
+features <- SelectIntegrationFeatures(object.list = so.list) %>%
+  remove_genes(species = "mouse" , tcr=T, ig=F, cell_cycle=F, mito=F, histone=F, ribosome=F)
+
+## PCA run on integration features, not all features
+so.list <- lapply(so.list, FUN = function(x) {
+    x <- ScaleData(x, features = features, verbose = F)
+    x <- RunPCA(x, features = features, verbose = F)
+})
+
+## ID anchors
+anchors <- FindIntegrationAnchors(object.list = so.list, anchor.features = features, reduction = "rpca")
+
+## created integrated data set
+so <- IntegrateData(anchorset = anchors)
+
+## specify that we will perform downstream analysis on the corrected data note that the
+### original unmodified data still resides in the 'RNA' assay
+DefaultAssay(so) <- "integrated"
+
+head(so)
+
+rm(so.list, anchors); gc()
+
+saveRDS(so, checkpoint)
+```
+
+# load integrated checkpoint
+```{r, eval=!run_integration}
+so <- readRDS(checkpoint)
+DefaultAssay(so) <- "integrated"
+so
+```
+
+# first-pass clustering (to find contaminating cells)
+```{r}
+#  =============== data processing ===============
+vf.clean <- remove_genes(VariableFeatures(so), species = "mouse",tcr = T, ig = T, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so <- ScaleData(so)
+so <- RunPCA(so, features = vf.clean)
+
+ElbowPlot(so, ndims = 40)
+
+#  =============== first pass: 25 PCs, res 0.2 ===============
+so <- FindNeighbors(so, reduction = "pca", dims = 1:25, verbose = FALSE)
+so <- FindClusters(so, resolution = 0.2, verbose = FALSE)
+so$firstpass_cluster <- so$seurat_clusters
+
+# RNA assay for marker checks / DEGs
+## RNA counts are still split into one layer per batch after IntegrateData - join before normalizing / DEGs
+DefaultAssay(so) <- "RNA"
+so[["RNA"]] <- JoinLayers(so[["RNA"]])
+so <- NormalizeData(so)
+```
+
+# remove contaminating cluster
+```{r, fig.width=10, fig.height=5}
+# first-pass cluster 9 = B cell / macrophage contamination (Cd79a, H2, C1q, Apoe; ~155 cells, mostly salivary gland)
+## first-pass cluster 4 (Hspa1a/b, Jun, Fos - stress-high Cd69+ kidney/liver TRM) is kept
+contam.genes <- c("Cd79a", "Cd74", "H2-Aa", "H2-Ab1", "C1qa", "C1qb", "Apoe", "Lyz2") %>% intersect(rownames(so))
+DotPlot(so, features = contam.genes, group.by = "firstpass_cluster")
+
+contam.cluster <- "9"
+contam.score <- colMeans(as.matrix(LayerData(so, assay = "RNA", layer = "data")[contam.genes, ])) %>%
+  tapply(so$firstpass_cluster, mean)
+contam.score
+stopifnot(names(which.max(contam.score)) == contam.cluster)
+
+table(so$split_group[so$firstpass_cluster == contam.cluster])
+contam.cells <- colnames(so)[so$firstpass_cluster == contam.cluster]
+saveRDS(contam.cells, file.path(path_trm, "seuratobjects/01_TRM-integrated_removed-contaminating-cells.rds"))
+
+so <- subset(so, cells = setdiff(colnames(so), contam.cells))
+so
+```
+
+# clustering
+```{r}
+#  =============== data processing (re-run without contaminating cells) ===============
+DefaultAssay(so) <- "integrated"
+so <- ScaleData(so)
+so <- RunPCA(so, features = vf.clean)
+
+ElbowPlot(so, ndims = 40)
+
+#  =============== clustering and dim reduction ===============
+so <- RunUMAP(so, reduction = "pca", dims = 1:25, verbose = FALSE)
+so <- FindNeighbors(so, reduction = "pca", dims = 1:25, verbose = FALSE)
+so <- FindClusters(so, resolution = 0.25, verbose = FALSE)
+
+# 0 Tem | 1 Tcm | 2 TRM (IEL, SG, kidney, fat) | 3 Tex-Term | 4 stress-high Cd69+ kidney/liver TRM
+# 5 Tex-Int/KLR | 6 Tem_2 side population (Ccr2, Itgax, Lgals3) | 7 Tex-ISG | 8 Tex-Prog | 9 Prolif
+
+#  =============== set up metadata ===============
+so$split_group <- factor(recode(as.character(so$split_group), !!!group_labels), levels = grouplevels)
+so$orig_cell_cluster <- factor(so$orig_cell_cluster, levels = origlevels)
+so$cell_cluster <- so$seurat_clusters
+Idents(so) <- "cell_cluster"
+DefaultAssay(so) <- "RNA"
+
+table(so$dataset, so$cell_cluster)
+```
+
+# UMAPs
+```{r, fig.width=8, fig.height=6}
+DimPlot(so, group.by = "cell_cluster", label = TRUE)
+DimPlot(so, group.by = "dataset", shuffle = TRUE)
+```
+
+# UMAP split by group
+```{r, fig.width=20, fig.height=8}
+DimPlot(so, group.by = "cell_cluster", split.by = "split_group", ncol = 5)
+```
+
+# original cluster labels (this study)
+```{r, fig.width=8, fig.height=6}
+DimPlot(so, group.by = "orig_cell_cluster", label = TRUE)
+
+# where does each original cluster land? (% of original cluster)
+so@meta.data %>%
+  filter(!is.na(orig_cell_cluster)) %>%
+  dplyr::count(orig_cell_cluster, cell_cluster) %>%
+  group_by(orig_cell_cluster) %>% mutate(pct = 100 * n / sum(n)) %>%
+  ggplot(aes(cell_cluster, orig_cell_cluster, fill = pct)) +
+  geom_tile() +
+  geom_text(aes(label = round(pct)))
+```
+
+# cluster composition per sample
+```{r, fig.width=12, fig.height=5}
+bar.df <- so@meta.data %>% dplyr::count(dataset, sample, cell_cluster)
+
+ggplot(bar.df, aes(sample, n, fill = cell_cluster)) +
+  geom_col(position = "fill") +
+  facet_grid(. ~ dataset, scales = "free_x", space = "free_x") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  labs(y = "fraction of cells")
+
+ggplot(bar.df, aes(sample, n, fill = cell_cluster)) +
+  geom_col() +
+  facet_grid(. ~ dataset, scales = "free_x", space = "free_x") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  labs(y = "# of cells")
+```
+
+# find DEGs
+```{r}
+DefaultAssay(so) <- "RNA"
+Idents(so) <- "cell_cluster"
+all.markers <- FindAllMarkers(so, features = vf.clean, only.pos = T, logfc.threshold = 0.25, assay = "RNA", test.use = "wilcox", verbose = T)
+
+write.csv(all.markers, file = paste0(outs, "/01_DEG per cluster.csv"))
+
+# top DEGs per cluster
+top_degs <- all.markers %>%
+  filter(p_val_adj < 0.05) %>%
+  group_by(cluster) %>%
+  slice_max(order_by = avg_log2FC, n = 10) %>%
+  ungroup()
+
+top_degs %>% group_by(cluster) %>% summarise(top_genes = paste(gene, collapse = ", ")) %>% as.data.frame()
+```
+
+# plot DEG
+```{r, fig.width=14, fig.height=6}
+top5 <- all.markers %>%
+  filter(p_val_adj < 0.05) %>%
+  group_by(cluster) %>%
+  slice_max(order_by = avg_log2FC, n = 5) %>%
+  ungroup()
+
+DotPlot(so, features = unique(top5$gene), group.by = "cell_cluster") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+```
+
+# export seurat object
+```{r}
+saveRDS(so, file.path(path_trm, "seuratobjects/01_TRM-integrated_ClusteredSeuratObj.rds"))
+saveRDS(vf.clean, file.path(path_trm, "seuratobjects/01_TRM-integrated_CleanedVariableFeatures.rds"))
+```

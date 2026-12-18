@@ -1,0 +1,677 @@
+# packages
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse) 
+    library(Seurat)
+    library(RColorBrewer)
+    library(viridis)
+    library(cowplot)
+    library(data.table)
+    library(ggpubr)
+    library(ComplexHeatmap)
+    library(ggrepel)
+    library(ggh4x)
+  })
+```
+
+# import data and set paths
+```{r}
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR187 - cTCM rechallenge clone tracing (5 Jan 2026)"
+outs <- paste0(path, "/01_scAnalysis/outs")
+
+so <- readRDS(file.path(path, "01_scAnalysis/seuratobjects/CR187_04_ClusteredSeuratObj.rds"))             # day 7 scRNA/TCR-seq
+vf.clean <- readRDS(file.path(path, "01_scAnalysis/seuratobjects/CR187_04_CleanedVariableFeatures.rds"))  # cleaned list of variable features
+bTCR_filtered <- readRDS(file.path(path, "02_bulkTCR_data", "bTCR_data_processed.rds"))                   # day -1 bulk TCR-seq of sorted polyclonal T cell subsets 
+
+DimPlot(so)
+head(bTCR_filtered)
+```
+
+# plot aesthetics
+```{r}
+# palette
+cluster.pal <- c(
+  "Tn/Tcm" = "#3f9b9e",   
+  "Teff_1"  = "#E76255",  
+  "Teff_2"  = "#FAD06E", 
+  "Tex"     = "#9B3440", 
+  "ISG"     = "#a0a1d1",  
+  "Prolif"  = "#e6af7c"   
+)
+
+
+group.pal <- c(cTcm = "#65c7ca", aTcm = "#1c3fbc", Endogenous = "Grey70")
+
+clone.pal.d7 <- c(
+  "Teff 1 Bias" = "#f8a523",
+  "Teff 2 Bias" = "#f6d13a",
+  "Tex Bias" = "#de311e",
+  "Divergent" = "#e6af7c"
+)
+
+clone.pal.d0 <- c(
+  "cTcm Bias" = "#53a5da",
+  "Divergent" = "#e6af7c"
+)
+
+sort.pal <- c(
+  "cTcm" = "#65c7ca",
+  "cTem1" = "#f8a523",
+  "cTem2" = "#f6d13a",
+  "TexTerm" = "#de311e",
+  "TexProg" = "#662d91"
+  )
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        strip.background = element_rect(fill = NA),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), strip.background = element_rect(fill = NA), 
+                                      strip.text = element_text(hjust = 0.5, face = "plain", size = 14))
+
+plot.theme.box <- theme_bw() + 
+  theme(plot.title = element_text(hjust =  0.5 , size = 14, color = "black"),
+        plot.subtitle = element_text(hjust = 0.5 , size = 10, color = "black"), 
+        axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(size = 12),
+        axis.ticks = element_line(color = "black", linewidth = 0.7), 
+        strip.background = element_blank(), strip.text = element_text(hjust = 0, size = 11),
+        panel.border = element_rect(colour = "black", linewidth = 0.7), 
+        panel.grid = element_blank()
+        )
+```
+
+# basic dim reduction plots per group - cluster IDs and per group
+```{r}
+# == dimplot ==========================
+p1 <- DimPlot(so, cols = cluster.pal, shuffle = T, pt.size = 0.7) & plot.theme.umap & force_panelsizes(rows = unit(3, "in"), cols = unit(3, "in"))
+
+p2 <- DimPlot(so, cols = group.pal, group.by = "Group", shuffle = T, pt.size = 0.7) & 
+  plot.theme.umap & force_panelsizes(rows = unit(3, "in"), cols = unit(3, "in")) & labs(title = element_blank())
+
+plot_grid(p1, p2)
+
+
+# == cluster distribution per group  ==========================
+umap.df <- data.frame(so@meta.data,  so@reductions$umap@cell.embeddings) 
+
+groups <- c("aTcm", "cTcm",  "Endogenous")
+
+plots <- lapply(groups, function(x){ 
+
+  subset.df <- umap.df %>% filter(Group == x)
+  
+  p1 <- ggplot(data = umap.df, aes(x = umap_1, y = umap_2)) + 
+    geom_point(color = 'grey80', size = 0.5) + 
+    geom_point(data = subset.df, aes(color = cell_cluster), show.legend = F, size = 0.5) + 
+    scale_color_manual(values = cluster.pal) +
+    plot.theme.umap +
+    ggtitle(subset.df$Group %>% unique)
+  
+  p2 <- subset.df %>% count(cell_cluster) %>% mutate(n = 100*n/sum(n)) %>% 
+    ggplot(aes(x = n, y = " ", fill = cell_cluster)) + 
+    geom_col(show.legend = F) +
+    scale_fill_manual(values = cluster.pal) + 
+    plot.theme + 
+    scale_x_continuous(expand = expansion(c(0,0)), breaks = c(0,50,100)) + 
+    labs(x = "% of Cells", y = element_blank(),) + 
+    theme(axis.ticks.y = element_blank())
+  
+  stiched.plots <- plot_grid(
+    p1,
+    plot_grid(NULL, p2, NULL, ncol = 3, rel_widths = c(0.1, 0.8, 0.1)),
+    ncol = 1,
+    rel_heights = c(3.6, 1)) 
+  
+  return(stiched.plots)
+
+})
+
+do.call(plot_grid, c(plots, ncol = 3))
+
+ggsave(filename = "11_clusterdist_pergroup.pdf", path = outs, height = 3.8, width = 8)
+
+```
+# different DEG plots
+```{r}
+# == find degs ==========================
+degs <- FindAllMarkers(so, only.pos = T, assay = "RNA", features = vf.clean)
+write.csv(degs, file = file.path(outs, "11_DEGs_percluster.csv"))
+degs %>% group_by(cluster) %>% slice_max(n=10, order_by = avg_log2FC)
+
+
+
+# == exh and effector features ==========================
+
+FeaturePlot(so, features = c("Zeb2", "Tox", "West_Eff_Module", "West_Exh_Module"), ncol = 2) & plot.theme.umap & scale_color_distiller(palette = "RdBu", direction = 1)
+
+FeaturePlot(so, features = c("West_Eff_Module", "West_Exh_Module")) & 
+  plot.theme.umap & scale_color_distiller(palette = "PuRd", direction = 1)
+
+
+
+FeaturePlot(so, features = c("Cx3cr1", "Il7r","Tox","Pdcd1", "Lag3"), ncol = 5) & 
+  plot.theme.umap & scale_color_distiller(palette = "PuRd", direction = 1) & 
+  force_panelsizes(rows = unit(2, "in"), cols = unit(2, "in")) & NoLegend()
+
+ggsave(filename = "11_umap_genes.pdf", path = outs, width = 12)
+
+
+
+VlnPlot(so, features = c("West_Eff_Module", "West_Exh_Module"), sort = "ascending", pt.size = 0) & plot.theme & rotate_x_text(45) & theme(legend.position = "none")
+
+DotPlot(so, features = c("Tox", "Pdcd1", "Havcr2","Lag3", 
+                         "Zeb2", "Klrg1", "Cx3cr1", 
+                         "Gzma", "Cxcr3", "Ccr2", "Ly6c2", "Gzmm","Klrk1",
+                         "Tcf7", "Sell", "Il7r", 
+                         "Mki67", "Pclaf",
+                         "Ifit1", "Isg15"
+                         ), cluster.idents = T) &
+  scale_color_distiller(palette = "RdBu", direction = -1) & 
+  rotate_x_text(45) & 
+  force_panelsizes(rows = unit(2.3, "in"), cols = unit(4.6, "in"))& 
+  labs(x = element_blank(), y = element_blank())
+
+
+DotPlot(so, features = c("Zeb2", "Klrg1", "Cx3cr1", "Klrk1",
+                         "Ccr2", "Gzmm",
+                         "Tox", "Pdcd1", "Havcr2",
+                         "Il7r", "Tcf7"
+                         ), 
+        cluster.idents = F) &
+  scale_color_distiller(palette = "RdBu", direction = -1) & 
+  rotate_x_text(45) & 
+  scale_y_discrete(limits = rev) &
+  force_panelsizes(rows = unit(2.1, "in"), cols = unit(2.5, "in"))& 
+  labs(x = element_blank(), y = element_blank()) &
+  theme(axis.text.x = element_text(face = "italic"))
+
+ggsave(filename = "11_deg-dotplot-small.pdf", path = outs, height = 3.8, width = 8)
+
+
+```
+
+
+# create vectors of shared clones
+```{r}
+shared.clones <- intersect(bTCR_filtered$Tcrb_Group, so$Tcrb_Group)
+shared.clones.exp.d7 <- intersect(bTCR_filtered$Tcrb_Group[bTCR_filtered$Sample =="cTcm"], so$Tcrb_Group[so$CloneSize_Day7>3])
+
+length(shared.clones)
+length(shared.clones.exp.d7)
+```
+
+# find clone behaviors pre-rechallenge - restricted to clones that are longitudinally traced
+```{r}
+# == find clone proportions ==========================
+cm.clone.df.pre <- bTCR_filtered %>% filter(Tcrb_Group %in% shared.clones.exp.d7, Group == "cTcm") %>% ungroup() %>%
+  select(Tcrb_Group, Sample, ClonePopCount) %>%
+  group_by(Tcrb_Group, Sample) %>% summarise(ClonePopCount = sum(ClonePopCount)) %>% 
+  ungroup() %>% group_by(Tcrb_Group) %>% mutate(CloneSize = sum(ClonePopCount), ClonePopCount = ClonePopCount / sum(ClonePopCount)) %>%
+  pivot_wider(names_from = Sample, values_from = ClonePopCount) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0)))
+
+ 
+# == cluster clones ==========================
+set.seed(22)
+clusters <- kmeans(cm.clone.df.pre %>% select(-c(Tcrb_Group, CloneSize)), centers = 2)
+cm.clone.df.pre$Clone_Behavior <- clusters$cluster
+
+cm.clone.df.pre$Clone_Behavior[cm.clone.df.pre$Clone_Behavior == "2"] <- "cTcm Bias"
+cm.clone.df.pre$Clone_Behavior[cm.clone.df.pre$Clone_Behavior == "1"] <- "Divergent"
+
+
+cm.clone.df.pre
+
+clone.hm.pre <- cm.clone.df.pre %>% select(-c(Tcrb_Group, CloneSize, Clone_Behavior)) %>% 
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col= brewer.pal(9, "Purples"), 
+          row_split = cm.clone.df.pre$Clone_Behavior,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0, 
+          top_annotation = columnAnnotation(` ` = colnames(.), col = list(` ` = sort.pal), show_legend = F),
+          width = unit(6, "cm"), height = unit(5, "cm"), column_dend_height = unit(0.2, "cm"), 
+          column_title = paste("n =", length(cm.clone.df.pre$Tcrb_Group), "cTcm:Arm Clones \n Expanded in Rechallenge"))
+
+clone.hm.pre
+
+```
+
+# cluster distribution by clone behavior
+```{r}
+# add clone data to the dataset ===============
+so@meta.data$CloneBehavior <- NA
+
+meta.df <- inner_join(x = cm.clone.df.pre %>% select(Tcrb_Group, CloneSize, Clone_Behavior), 
+      y = so@meta.data %>% rownames_to_column("cell_bar"),
+      by = 'Tcrb_Group') 
+
+
+clone.behaviors <- meta.df$Clone_Behavior
+names(clone.behaviors) <- meta.df$cell_bar
+clone.behaviors
+
+so <- AddMetaData(so, metadata = clone.behaviors, col.name = "CloneBehavior")
+
+#  =============== visualize cluster distributions per behavior ===============
+umap.df <- data.frame(so@meta.data,  so@reductions$umap@cell.embeddings) 
+
+
+groups <- c("cTcm Bias",  "Divergent")
+
+plots <- lapply(groups, function(x){ 
+
+  subset.df <- umap.df %>% filter(CloneBehavior == x)
+  
+  p1 <- ggplot(data = umap.df, aes(x = umap_1, y = umap_2)) + 
+    geom_point(color = 'grey80', size = 1.2) + 
+    geom_point(data = subset.df, aes(color = cell_cluster), show.legend = F, size = 1.2) + 
+    scale_color_manual(values = cluster.pal) +
+    plot.theme.umap +
+    ggtitle(subset.df$CloneBehavior %>% unique)
+  
+  p2 <- subset.df %>% count(cell_cluster) %>% mutate(n = 100*n/sum(n)) %>% 
+    ggplot(aes(x = n, y = " ", fill = cell_cluster)) + 
+    geom_col(show.legend = F) +
+    scale_fill_manual(values = cluster.pal) + 
+    plot.theme + 
+    scale_x_continuous(expand = expansion(c(0,0)), breaks = c(0,50,100)) + 
+    labs(x = "% of Cells", y = element_blank(),) + 
+    theme(axis.ticks.y = element_blank())
+  
+  stiched.plots <- plot_grid(
+    p1,
+    plot_grid(NULL, p2, NULL, ncol = 3, rel_widths = c(0.1, 0.8, 0.1)),
+    ncol = 1,
+    rel_heights = c(3.6, 1)) 
+  
+  return(stiched.plots)
+
+})
+
+do.call(plot_grid, c(plots, ncol = 1))
+
+ggsave(filename = "11_cTcm_umap-by-clone.pdf", path = outs,  height = 8, width = 4)
+
+# =============== calculate cluster distribution of individual cTcm Clones ===============
+
+post.clone.freqs <- so@meta.data %>% count(cell_cluster_prolif_projected, CloneBehavior, Tcrb_Group) %>% 
+  filter(!is.na(CloneBehavior)) %>% group_by(CloneBehavior, Tcrb_Group) %>% 
+  mutate(clone_n = sum(n), n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster_prolif_projected, values_from = n, values_fill = 0)
+
+
+p1 <- post.clone.freqs %>% ggplot(aes(y = 100*(Teff_1+Teff_2), x = CloneBehavior)) + 
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.2, height = 0, aes(color = CloneBehavior, size = clone_n), show.legend = T, alpha = 0.5) + 
+  stat_compare_means(method = "wilcox.test", comparisons = list(c("cTcm Bias", "Divergent")), tip.length = 0) + 
+  labs(x = "Clone Behavior", y = "% of Clone In Teff Clusters") +
+  scale_color_manual(values = clone.pal.d0) +
+  plot.theme + rotate_x_text(45) +
+  scale_y_continuous(expand = expansion(c(0.05,0.1)), breaks = c(0,25,50,75,100)) +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(1.3, "in")) + 
+  guides(color = "none")
+
+p2 <- post.clone.freqs %>% ggplot(aes(y = 100*(Tex), x = CloneBehavior)) + 
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.2, height = 0, aes(color = CloneBehavior, size = clone_n), show.legend = T, alpha = 0.5) + 
+  stat_compare_means(method = "wilcox.test", comparisons = list(c("cTcm Bias", "Divergent")), tip.length = 0) + 
+  labs(x = "Clone Behavior", y = "% of Clone In Tex Cluster") +
+  scale_color_manual(values = clone.pal.d0) +
+  plot.theme + rotate_x_text(45) +
+  scale_y_continuous(expand = expansion(c(0.05,0.1)), breaks = c(0,25,50,75,100)) +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(1.3, "in")) + 
+  guides(color = "none") 
+
+
+p1 + p2
+  
+```
+
+# heatmap between timepoints
+```{r}
+# == day 7 phenotype of traced clones ==========================
+clone.prop.df.d7.traced <- so@meta.data %>% 
+  filter(Tcrb_Group %in% cm.clone.df.pre$Tcrb_Group) %>% 
+  dplyr::count(cell_cluster_prolif_projected, Tcrb_Group) %>%
+  group_by(Tcrb_Group) %>% mutate(n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster_prolif_projected, values_from = n, values_fill = 0) %>%
+  ungroup() %>% as.data.frame()
+
+# == combine memory + day 7 phenotypes into one dataframe ==========================
+cm.clone.df.2sided <- inner_join(cm.clone.df.pre, clone.prop.df.d7.traced, by = "Tcrb_Group") %>%
+  mutate(across(everything(), ~replace_na(.x, 0)))
+
+mem.cols <- setdiff(colnames(cm.clone.df.pre), c("Tcrb_Group", "CloneSize", "Clone_Behavior"))
+d7.cols  <- setdiff(colnames(clone.prop.df.d7.traced), "Tcrb_Group")
+
+mat.2sided <- cm.clone.df.2sided %>% select(all_of(c(mem.cols, d7.cols))) %>% as.matrix()
+rownames(mat.2sided) <- cm.clone.df.2sided$Tcrb_Group
+
+# == column split by timepoint, colored by their respective palettes ==========================
+timepoint.split <- factor(c(rep("Memory", length(mem.cols)), rep("Day 7", length(d7.cols))), 
+                           levels = c("Memory", "Day 7"))
+col.pal.2sided <- c(sort.pal, cluster.pal)
+
+# == heatmap: rows hierarchically clustered on full (memory + day 7) phenotype, split by kmeans behavior ==========================
+clone.hm.2sided <- mat.2sided %>%
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col = brewer.pal(9, "Purples"), 
+          cluster_rows = T, row_split = cm.clone.df.2sided$Clone_Behavior, show_row_dend = F,
+          column_split = timepoint.split, cluster_column_slices = F, show_column_dend = T,
+          row_title_rot = 0, 
+          top_annotation = columnAnnotation(` ` = colnames(mat.2sided), col = list(` ` = col.pal.2sided), show_legend = F),
+          width = unit(8, "cm"), height = unit(5, "cm"), column_dend_height = unit(0.2, "cm"),
+          column_title = paste("n =", nrow(mat.2sided), "cTcm Clones After Rechallenge"),
+          show_row_names = F)
+
+clone.hm.2sided
+```
+# correlation of cTcm frequency with effector and exhaustion phenotypes
+```{r}
+
+p1 <- cm.clone.df.2sided %>% ggplot(aes(x = 100*cTcm, y = 100*(Teff_1 + Teff_2))) + 
+  geom_smooth(method = "lm", color = '#E76255', fill = "#E76255", linetype = "dashed") +
+  geom_point(size = 3, alpha = 0.6) + 
+  labs(x = "% of Clone cTcm Pre-Transfer", y = "% of Clone in Teff Clusters (7 dpi)")+ 
+  stat_cor() + 
+  plot.theme.box + 
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2.4, "in"))
+
+
+p2 <- cm.clone.df.2sided %>% ggplot(aes(x = 100*cTcm, y = 100*Tex)) + 
+  geom_smooth(method = "lm", color = '#9B3440', fill = '#9B3440', linetype = "dashed") +
+  geom_point(size = 3, alpha = 0.6) + 
+  stat_cor() + 
+  plot.theme.box + 
+  labs(x = "% of Clone cTcm Pre-Transfer", y = "% of Clone in Tex Cluster (7 dpi)")+ 
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2.4, "in"))
+
+plot_grid(p1,p2)
+
+```
+
+# calculate expansion of cTcm biased clones
+```{r}
+# == pre-transfer: clone as % of all cTcm reads (bulk TCR-seq, day -1) ==========================
+pre.freq.df <- bTCR_filtered %>% filter(Group == "cTcm") %>%
+  mutate(Tcrb_Group = as.character(Tcrb_Group)) %>%
+  group_by(Tcrb_Group) %>% summarise(ClonePopCount = sum(ClonePopCount)) %>%
+  ungroup() %>% mutate(Freq_Pre = 100 * ClonePopCount / sum(ClonePopCount)) %>%
+  select(Tcrb_Group, Freq_Pre)
+
+# == day 7: clone as % of all cTcm cells (scRNA/TCR-seq) ==========================
+post.freq.df <- so@meta.data %>% filter(Group == "cTcm") %>%
+  mutate(Tcrb_Group = as.character(Tcrb_Group)) %>%
+  count(Tcrb_Group) %>% mutate(Freq_Day7 = 100 * n / sum(n)) %>%
+  select(Tcrb_Group, Freq_Day7)
+
+# == combine, add pre-transfer cTcm fraction for the correlation, compute FC ==========================
+fc.df <- cm.clone.df.pre %>% select(Tcrb_Group, cTcm, Clone_Behavior) %>% 
+  mutate(Tcrb_Group = as.character(Tcrb_Group)) %>%
+  left_join(pre.freq.df, by = "Tcrb_Group") %>%
+  left_join(post.freq.df, by = "Tcrb_Group") %>%
+  mutate(FC = Freq_Day7 / Freq_Pre, log2FC = log2(FC))
+
+sum(is.na(fc.df$Freq_Pre) | is.na(fc.df$Freq_Day7))  # sanity check -- should be 0
+
+# == plots ==========================
+p1 <- fc.df %>% ggplot(aes(x = Clone_Behavior, y = log2FC)) + 
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.2, height = 0, aes(color = Clone_Behavior), show.legend = F, size = 2) + 
+  stat_compare_means(method = "wilcox.test", comparisons = list(c("cTcm Bias", "Divergent")), tip.length = 0) + 
+  labs(x = "Clone Behavior", y = "Log2 FC Clonal Frequency\n(Day 7 / Pre-Transfer)") +
+  scale_color_manual(values = clone.pal.d0) +
+  plot.theme + rotate_x_text(45) +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(1.3, "in"))
+
+p2 <- fc.df %>% ggplot(aes(x = 100*cTcm, y = log2FC)) + 
+  geom_smooth(method = "lm", linetype = "dashed", color = "black") +
+  geom_point(size = 3, alpha = 0.6) + 
+  stat_cor() + 
+  plot.theme.box + 
+  labs(x = "% of Clone cTcm Pre-Transfer", y = "Log2 FC Clonal Frequency\n(Day 7 / Pre-Transfer)") +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2.4, "in"))
+
+plot_grid(p1, p2)
+
+ggsave(filename = "11_cTcm_ClonalExpansionFC.pdf", path = outs, height = 4, width = 6)
+
+```
+
+# Effector and exhaustion module
+```{r}
+
+plot.df <- so@meta.data %>% filter(!is.na(CloneBehavior)) %>% group_by(CloneBehavior, Tcrb_Group) %>%
+  summarise(West_Exh_Module = mean(West_Exh_Module), West_Eff_Module = mean(West_Eff_Module), clone_n = n())
+
+p1 <- plot.df %>% 
+  ggplot(aes(y = West_Exh_Module, x = CloneBehavior)) + 
+  geom_boxplot(outlier.shape = NA, fill = NA) +
+  geom_jitter(width = 0.2, height = 0, aes(color = CloneBehavior, size = clone_n), show.legend = T, alpha = 0.5) + 
+  stat_compare_means(method = "wilcox.test", comparisons = list(c("cTcm Bias", "Divergent")), tip.length = 0) + 
+  labs(x = "Clone Behavior", y = "Clonal Exhaustion Module") +
+  scale_color_manual(values = clone.pal.d0) + scale_fill_manual(values = clone.pal.d0) +
+  plot.theme + rotate_x_text(45) +
+  scale_y_continuous(expand = expansion(c(0.05,0.1))) +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(1.3, "in")) + 
+  guides(color = "none")
+
+p1
+
+ggsave(filename = "11_ExhaustionScore_West_byBehavior.pdf", path = outs, height = 4, width = 4)
+
+```
+
+
+# DEGs between clone behaviors
+```{r}
+# marker genes between cTcm bias and others ============
+DefaultAssay(so) <- "RNA"
+
+cells.cm.bias <- filter(so@meta.data, CloneBehavior == "cTcm Bias") %>% rownames()
+cells.divergent <- filter(so@meta.data, CloneBehavior == "Divergent") %>% rownames()
+
+cm.xfer.markers <- FindMarkers(object = so, ident.1 = cells.cm.bias, ident.2 = cells.divergent, assay = "RNA", logfc.threshold = 0, min.pct = 0.1, features = vf.clean)
+cm.xfer.markers <- cm.xfer.markers %>%
+    mutate(sig = case_when(
+    p_val_adj < 0.01 & avg_log2FC >  0.25 ~ "cTcm Bias",
+    p_val_adj < 0.01 & avg_log2FC < -0.25 ~ "Divergent",
+    TRUE                                   ~ "ns"
+  )) %>%
+   mutate(label = ifelse(rownames(.) %in% c("Tox", 'Pdcd1', "Klrg1", 'S1pr5', 'Lgals3', 'Klrk1') & sig != "ns", rownames(.), NA)) 
+
+cm.xfer.markers %>%
+  ggplot(aes(x = avg_log2FC, y = -log10(p_val_adj)))+ 
+  geom_point(aes(color = sig), show.legend = F) + 
+  geom_text_repel(aes(label = label), color = 'black', max.overlaps = 2, min.segment.length = 0.2) +
+  plot.theme.box + 
+  labs(x = "Log2 Fold-Change", y = "-Log10 P Value", title = "cTcm biased (up) vs Divergent clones (down)") +
+  scale_color_manual(values = clone.pal.d0, na.value = "grey70")
+
+```
+
+
+
+# plot genes from West exhaustion module
+```{r}
+
+genes <- c("Tox", "Pdcd1", 'Lag3', 'Ctla4','Cdk6', 'Tnfrsf9', 'Oxsr1',"Fkbp5") %>% rev # these are all genes from DN west d7 cl13 vs arm
+
+# == select 4 largest clones per behavior, ranked by day 7 clone size ==========================
+d7.size <- so@meta.data %>% 
+  mutate(Tcrb_Group = as.character(Tcrb_Group)) %>%
+  filter(Tcrb_Group %in% as.character(cm.clone.df.pre$Tcrb_Group)) %>% 
+  distinct(Tcrb_Group, CloneSize_Day7)
+
+top.clones <- cm.clone.df.pre %>% mutate(Tcrb_Group = as.character(Tcrb_Group)) %>%
+  left_join(d7.size, by = "Tcrb_Group") %>%
+  group_by(Clone_Behavior) %>% slice_max(order_by = CloneSize_Day7, n = 4, with_ties = F) %>% 
+  arrange(Clone_Behavior, desc(CloneSize_Day7)) %>% ungroup() %>%
+  mutate(Clone_Label = paste0(Clone_Behavior, " #", row_number()), .by = Clone_Behavior)
+
+# == label day 7 cells belonging to these clones ==========================
+cell.labels <- so@meta.data %>% rownames_to_column("cell_bar") %>% 
+  select(cell_bar, Tcrb_Group) %>%
+  filter(Tcrb_Group %in% top.clones$Tcrb_Group) %>% 
+  left_join(top.clones %>% select(Tcrb_Group, Clone_Behavior, Clone_Label), by = "Tcrb_Group")
+
+clone.label.vec <- cell.labels$Clone_Label
+names(clone.label.vec) <- cell.labels$cell_bar
+
+so <- AddMetaData(so, metadata = clone.label.vec, col.name = "Clone_Label")
+
+so.sub <- subset(so, cells = names(clone.label.vec))
+DefaultAssay(so.sub) <- "RNA"
+
+# == dotplot ==========================
+dot.df <- DotPlot(so.sub, features = genes, group.by = "Clone_Label")$data %>%
+  mutate(Clone_Behavior = str_remove(id, " #.*"),
+         id = factor(id, levels = top.clones$Clone_Label),
+         features.plot = factor(features.plot, levels = genes)) %>%
+  group_by(features.plot) %>% mutate(avg.exp.z = as.numeric(scale(avg.exp))) %>% ungroup()
+
+dot.df %>% 
+  ggplot(aes(y = features.plot, x = id, size = pct.exp, color = avg.exp.z)) + 
+  geom_point() + 
+  scale_color_distiller(palette = "RdBu", direction = -1) +
+  scale_size_continuous(range = c(0.5, 6), limits = c(0, 100)) +
+  plot.theme.box + rotate_x_text(45) +
+  labs(x = element_blank(), y = element_blank(), size = "% Expressed", color = "Avg. Expression\n(z-score)") +
+  facet_wrap(~Clone_Behavior, scales = "free_x")+
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1, "in")) +
+  theme(axis.text.y = element_text(face = "italic"))
+
+```
+# cosine similarity among hosts
+```{r}
+npcs <- 30
+
+# == build cell-level table: host + clone barcode, transferred cells only ==========================
+cell.df <- so@meta.data %>% rownames_to_column("cell_bar") %>% 
+  filter(!final_assign %in% c("NoXfer", "negative", "multiplet")) %>% 
+  filter(!is.na(Tcrb_iRep)) %>% 
+  select(cell_bar, host = final_assign, clone = Tcrb_iRep, Group)
+
+pca.mat <- Embeddings(so, reduction = "pca")[, 1:npcs]
+
+# == helper: clones expanded (>3 cells) independently in >=2 hosts ==========================
+find_expanded_shared_clones <- function(df, min_cells = 4, min_hosts = 2) {
+  host.clone.counts <- df %>% count(host, clone) %>% filter(n > min_cells)
+  qualifying.clones <- host.clone.counts %>% count(clone) %>% filter(n >= min_hosts) %>% pull(clone)
+  df %>% semi_join(host.clone.counts %>% filter(clone %in% qualifying.clones), by = c("host", "clone"))
+}
+
+# == helper: average each PC across cells, per clone-host combo -> wide matrix ==========================
+compute_avg_pcs <- function(df, pca.mat) {
+  pc.df <- as.data.frame(pca.mat[df$cell_bar, , drop = F]) %>% 
+    mutate(clone = df$clone, host = df$host)
+  
+  avg.df <- pc.df %>% group_by(clone, host) %>% 
+    summarise(across(starts_with("PC_"), mean), .groups = "drop")
+  
+  avg.mat <- avg.df %>% select(starts_with("PC_")) %>% as.matrix()
+  rownames(avg.mat) <- paste(avg.df$clone, avg.df$host, sep = "__")
+  
+  list(mat = avg.mat, key = avg.df %>% select(clone, host))
+}
+
+# == helper: cosine similarity between two PC vectors ==========================
+cosine_sim_vec <- function(v1, v2) sum(v1 * v2) / (sqrt(sum(v1^2)) * sqrt(sum(v2^2)))
+
+# == helper: all pairwise cross-host similarities for the same clone ==========================
+compute_cross_host_cosine <- function(avg.pcs) {
+  avg.pcs$key %>% group_by(clone) %>% filter(n_distinct(host) >= 2) %>% group_split() %>% 
+    map_dfr(function(clone.key) {
+      host.pairs <- combn(clone.key$host, 2, simplify = FALSE)
+      map_dfr(host.pairs, function(hp) {
+        r1 <- paste(unique(clone.key$clone), hp[1], sep = "__")
+        r2 <- paste(unique(clone.key$clone), hp[2], sep = "__")
+        data.frame(cos_sim = cosine_sim_vec(avg.pcs$mat[r1, ], avg.pcs$mat[r2, ]), clone = unique(clone.key$clone))
+      })
+    })
+}
+
+# == real data: same clone, across hosts ==========================
+real.qualifying <- find_expanded_shared_clones(cell.df)
+real.avg.pcs <- compute_avg_pcs(real.qualifying, pca.mat)
+real.sim <- compute_cross_host_cosine(real.avg.pcs) %>% mutate(comparison = "Same Clone\n(Across Hosts)")
+
+# == control 1: shuffle clone barcodes within Group, BEFORE finding expanded clones ==========================
+set.seed(22)
+n.perm <- 20
+shuffled.sim <- map_dfr(1:n.perm, function(i) {
+  shuffled.df <- cell.df %>% group_by(Group) %>% mutate(clone = sample(clone)) %>% ungroup()
+  qualifying <- find_expanded_shared_clones(shuffled.df)
+  avg.pcs <- compute_avg_pcs(qualifying, pca.mat)
+  compute_cross_host_cosine(avg.pcs) %>% mutate(perm = i)
+}) %>% mutate(comparison = "Shuffled Clone\n(Across Hosts)")
+
+# == control 2: avg-PC vector of one clone vs a different clone, same Group only (one host each) ==========================
+clone.group.map <- real.qualifying %>% distinct(clone, Group)
+
+diff.clone.pairs <- clone.group.map %>% group_by(Group) %>% 
+  group_map(~ combn(.x$clone, 2, simplify = FALSE)) %>% unlist(recursive = FALSE)
+
+diff.clone.sim <- map_dfr(diff.clone.pairs, function(cp) {
+  r1 <- rownames(real.avg.pcs$mat)[startsWith(rownames(real.avg.pcs$mat), paste0(cp[1], "__"))][1]
+  r2 <- rownames(real.avg.pcs$mat)[startsWith(rownames(real.avg.pcs$mat), paste0(cp[2], "__"))][1]
+  data.frame(cos_sim = cosine_sim_vec(real.avg.pcs$mat[r1, ], real.avg.pcs$mat[r2, ]))
+}) %>% mutate(comparison = "Different Clones")
+
+
+# == combine ==========================
+plot.df <- bind_rows(
+  real.sim %>% select(cos_sim, comparison),
+  shuffled.sim %>% select(cos_sim, comparison),
+  diff.clone.sim %>% select(cos_sim, comparison)
+) %>% mutate(comparison = factor(comparison, levels = c("Same Clone\n(Across Hosts)", "Shuffled Clone\n(Across Hosts)", "Different Clones")))
+
+# == relabel comparisons ==========================
+plot.df <- plot.df %>% mutate(comparison = case_when(
+  comparison == "Same Clone\n(Across Hosts)" ~ "Clonal Sisters",
+  comparison == "Shuffled Clone\n(Across Hosts)" ~ "Shuffled",
+  comparison == "Different Clones" ~ "Non-Sisters"
+) %>% factor(levels = c("Clonal Sisters", "Shuffled", "Non-Sisters")))
+
+# == pairwise wilcoxon tests + bonferroni correction ==========================
+stat.df <- tibble(
+  group1 = c("Clonal Sisters", "Clonal Sisters"),
+  group2 = c("Shuffled", "Non-Sisters")
+) %>% 
+  mutate(p = map2_dbl(group1, group2, function(g1, g2) {
+    wilcox.test(plot.df$cos_sim[plot.df$comparison == g1], 
+                plot.df$cos_sim[plot.df$comparison == g2])$p.value
+  })) %>% 
+  mutate(p.adj = p.adjust(p, method = "bonferroni"),
+         p.adj.label = paste0(signif(p.adj, 3)),
+         y.position = max(plot.df$cos_sim) * c(1.05, 1.15))
+
+stat.df
+
+
+# == plot ==========================
+
+plot.df %>% ggplot(aes(x = fct_reorder(comparison, cos_sim), y = cos_sim)) + 
+  geom_violin(scale = "width", aes(fill = comparison), show.legend = F) +
+  geom_boxplot(width = 0.3, outlier.shape = NA) +
+  stat_pvalue_manual(stat.df, label = "p.adj.label", tip.length = 0) +
+  labs(x = element_blank(), y = "Cosine Similarity (PCs 1-30)", title = "Clonal Heritability Across Hosts") +
+  plot.theme + rotate_x_text(45) +
+  scale_fill_manual(values = c("#b86092", "grey90", "grey70"))
+
+```
+# save SO
+```{r}
+write_rds(so, file = file.path(path, "01_scAnalysis/seuratobjects/CR187_11_ClusteredSeuratObj_withBehav.rds"))
+```
+
+
+
+
+

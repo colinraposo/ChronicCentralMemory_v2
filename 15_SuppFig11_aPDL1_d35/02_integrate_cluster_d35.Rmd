@@ -1,0 +1,240 @@
+# load common libraries
+```{r}
+library(tidyverse) 
+library(Seurat)
+library(RColorBrewer)
+library(viridis)
+library(cowplot)
+library(ggridges)
+library(data.table)
+library(ggpubr)
+library(ComplexHeatmap)
+
+path <- "~/Experiments/CR155_scRNATCR_CloneTracingAntiPDL1"
+outs <- paste0(path, "/03_TetPosOnly/outs")
+
+so.list <- read_rds(paste0(path, "/99_seurat_objects/CR155_1A_DemuxedSeuratObjectList.rds"))
+
+so.list.tetpos <- list(so.list[[2]], so.list[[3]],so.list[[4]]) # select only d35 tetramer positive cells
+
+```
+
+# remove genes function
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE, mito=TRUE, histone=TRUE, ribosome=TRUE) {
+    print(paste("Before filtering:", length(features), "features"))
+
+    if (species == "human") {
+        if (tcr) {
+            features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+        }
+        if (ig) {
+            features <- features[!grepl("^IG[HLK][VDJC]", features)]
+        }
+        if (cell_cycle) {
+            features <- features[!(features %in% unlist(cc.genes))]
+        }
+        if (mito) {
+            features <- features[!grepl("^MT-", features)]
+        }
+    }
+    if (species == "mouse") {
+        if (tcr) {
+            features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+        }
+        if (tcr) {
+            features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+        }
+        if (ig) {
+            features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+        }
+        if (cell_cycle) {
+            features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+        }
+        if (mito) {
+            features <- features[!grepl("^Mt-", features)]
+        }
+      
+       if (histone) {
+            features <- features[!grepl("^Hist", features)]
+       }
+      
+       if (ribosome) {
+            features <- features[!grepl("^Rps", features)]
+       }
+      
+      if (ribosome) {
+            features <- features[!grepl("^Rpl", features)]
+        }
+      
+    }
+
+    print(paste("After filtering:", length(features), "features"))
+    
+    return(features)
+}
+```
+
+# pre-processing
+```{r}
+so.list.tetpos <- lapply(so.list.tetpos, function(x) {
+  # remove doublets and unidentified cells from individual so w/in so.list
+  x <- subset(x, droplet_type == "singlet")
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, selection.method = "vst", nfeatures = 2000)
+  return(x)
+})
+```
+
+# integration workflow
+```{r}
+# doing integration via RPCA 
+
+## find overlapping features
+### remove TCR genes 
+features <- SelectIntegrationFeatures(object.list = so.list.tetpos) %>% 
+  remove_genes(species = "mouse" , tcr=T, ig=F, cell_cycle=F, mito=F, histone=F, ribosome=F)
+
+## PCA run on integration features, not all features
+so.list.tetpos <- lapply(so.list.tetpos, FUN = function(x) {
+    x <- ScaleData(x, features = features, verbose = F)
+    x <- RunPCA(x, features = features, verbose = F)
+})
+
+## ID anchors
+anchors <- FindIntegrationAnchors(object.list = so.list.tetpos, anchor.features = features, reduction = "rpca")
+
+## created integrated dataset
+so.rpca <- IntegrateData(anchorset = anchors)
+
+## specify that we will perform downstream analysis on the corrected data note that the
+### original unmodified data still resides in the 'RNA' assay
+DefaultAssay(so.rpca) <- "integrated"
+
+```
+
+# mutate the metadata of seurat object
+```{r}
+so.rpca@meta.data <-so.rpca@meta.data %>%
+  separate(orig.ident, into = c("Lane", "Day", "Sort", "10X_Lane"), remove = F) %>% 
+  separate(final_assign, into = c("Group", "Rep"), remove = F) 
+
+head(so.rpca)
+
+table(so.rpca$Day, so.rpca$Sort)
+
+```
+
+# first pass of clustering
+```{r}
+so.clusters.1 <- so.rpca
+
+# clustering and dimensionality reduction
+DefaultAssay(so.clusters.1) <- "integrated"
+so.clusters.1 <- ScaleData(so.clusters.1)
+so.clusters.1 <- RunPCA(so.clusters.1, npcs = 30, features = features)
+
+so.clusters.1 <- RunUMAP(so.clusters.1, dims = 1:12)
+
+so.clusters.1 <- FindNeighbors(so.clusters.1, dims = 1:12)
+so.clusters.1 <- FindClusters(so.clusters.1,resolution = 0.2)
+
+# add cell cycle
+s.genes <- cc.genes$s.genes
+g2m.genes <- cc.genes$g2m.genes
+so.clusters.1 <- CellCycleScoring(so.clusters.1, s.features = s.genes, g2m.features = g2m.genes)
+
+# visualize clustering
+DimPlot(so.clusters.1, label = T)
+DimPlot(so.clusters.1, label = F, group.by = "Group", split.by = "Day")  & NoAxes()
+DimPlot(so.clusters.1, label = F, group.by = "Sort", split.by = "Day", shuffle = T)  & NoAxes()
+
+DefaultAssay(so.clusters.1) <- "RNA"
+FeaturePlot(so.clusters.1, features = c("Klrg1", "Cx3cr1", "Pdcd1", "Tox", "Havcr2" , "Tcf7", "Sell", "Mki67"), ncol = 4) & NoLegend() & NoAxes()
+
+
+DimPlot(so.clusters.1, label = T)
+DimPlot(so.clusters.1, group.by = "Phase") & NoAxes()
+
+```
+# identify naive & low quality cells
+```{r}
+# check for naive and low quality cells
+VlnPlot(so.clusters.1, features = c("Sell", "Ccr7", "Cd44", "Cxcr3"), pt.size = 0, ncol = 2) & scale_fill_brewer(palette = "Set1")
+VlnPlot(so.clusters.1, features = c("nFeature_RNA", "percent.mt"), pt.size = 0, ncol = 2)  & scale_fill_brewer(palette = "Set1")
+
+# subset to exclude C6 and C7 - C6 is naive / C7 is low quality
+so.clusters.1@meta.data$keep <-  "yes"
+so.clusters.1$keep[so.clusters.1$seurat_clusters %in% c("6", "7")] <-  "no"
+DimPlot(so.clusters.1, group.by = "keep")
+so.clusters.2 <- subset(so.clusters.1, keep == "yes")
+
+# pre-processing 
+DefaultAssay(so.clusters.2) <- "integrated"
+so.clusters.2 <- FindVariableFeatures(so.clusters.2)
+
+features.2 <- remove_genes(VariableFeatures(so.clusters.2), species = "mouse" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T)
+
+so.clusters.2 <- ScaleData(so.clusters.2)
+so.clusters.2 <- RunPCA(so.clusters.2, npcs = 30, features = features.2)
+
+# clustering and dimensionality reduction
+so.clusters.2 <- RunUMAP(so.clusters.2, dims = 1:10)
+so.clusters.2 <- FindNeighbors(so.clusters.2, dims = 1:10)
+so.clusters.2 <- FindClusters(so.clusters.2, resolution = 0.2)
+
+# visualize
+DimPlot(so.clusters.2, label = T)
+DimPlot(so.clusters.2, label = F, group.by = "Group", split.by = "Day")  & NoAxes() 
+DimPlot(so.clusters.2, label = F, group.by = "Sort", split.by = "Day", shuffle = T)  & NoAxes()
+
+DefaultAssay(so.clusters.2) <- "RNA"
+FeaturePlot(so.clusters.2, features = c("Klrg1", "Cx3cr1", "Pdcd1", "Tox", "Havcr2" , "Tcf7", "Sell", "Mki67"), ncol = 4) & NoLegend() & NoAxes()
+
+# cluster DEGs
+DefaultAssay(so.clusters.2) <- "RNA"
+all.deg <- FindAllMarkers(so.clusters.2, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, assay = "RNA", features = features.2)
+
+all.deg %>% group_by(cluster) %>% slice_max(n=10, order_by = avg_log2FC)
+
+
+```
+
+# rename clusters
+```{r}
+so.clusters.2@meta.data$cell_cluster <- NA
+so.clusters.2$cell_cluster[so.clusters.2$seurat_clusters == "0"] <- "Tex-KLR"
+so.clusters.2$cell_cluster[so.clusters.2$seurat_clusters == "1"] <- "Tex-Int"
+so.clusters.2$cell_cluster[so.clusters.2$seurat_clusters == "2"] <- "Tex-Term"
+so.clusters.2$cell_cluster[so.clusters.2$seurat_clusters == "3"] <- "Tex-Prog"
+so.clusters.2$cell_cluster[so.clusters.2$seurat_clusters == "4"] <- "Tex-ISG"
+so.clusters.2$cell_cluster[so.clusters.2$seurat_clusters == "5"] <- "Prolif"
+so.clusters.2$cell_cluster <- factor(so.clusters.2$cell_cluster, levels = c("Tex-KLR", "Tex-Int", "Tex-Term", "Tex-Prog", "Tex-ISG", "Prolif"))
+
+
+Idents(so.clusters.2) <- "cell_cluster"
+DimPlot(so.clusters.2)
+```
+# Export DEG
+```{r}
+# rename clusters
+all.deg$cell_cluster[all.deg$cluster == "0"] <- "Tex-KLR"
+all.deg$cell_cluster[all.deg$cluster == "1"] <- "Tex-Int"
+all.deg$cell_cluster[all.deg$cluster == "2"] <- "Tex-Term"
+all.deg$cell_cluster[all.deg$cluster == "3"] <- "Tex-Prog"
+all.deg$cell_cluster[all.deg$cluster == "4"] <- "Tex-ISG"
+all.deg$cell_cluster[all.deg$cluster == "5"] <- "Prolif"
+
+
+write.csv(all.deg, file = paste0(outs, "/3A_ClusterDEG.csv"))
+```
+
+# save RDS
+```{r}
+saveRDS(so.clusters.2, file = paste0(path, "/99_seurat_objects/CR155_3A_Clustered_TetPosDay35.rds"))
+```
+
+
+
+

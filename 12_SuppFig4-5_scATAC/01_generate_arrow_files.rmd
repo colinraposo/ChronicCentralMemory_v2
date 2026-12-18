@@ -1,0 +1,29 @@
+```{r}
+setwd("~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/processing_arrow_files")
+
+library(tidyverse)
+library(ArchR)
+
+addArchRGenome(genome = "mm10") #confirmed that this was the cellranger reference 23.06.20
+addArchRThreads(threads = 22) 
+
+frag_fles <- c("~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/lane1_gp33_ArmMemory/outs/fragments.tsv.gz" , 
+                "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/lane2_gp33_Cl13Memory/outs/fragments.tsv.gz", 
+                "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/NatImmuno_Cl13_d21/GSM5687867_Spleen_Chronic_D21_CD8_TetPos_ATAC_fragments.tsv.gz",
+                "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/NatImmuno_Cl13_d21/GSM5687866_Spleen_Chronic_D21_CD8_TetNeg_ATAC_fragments.tsv.gz", 
+               "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/lane3_gp33_ArmMemory_ArmRechallenge/outs/fragments.tsv.gz",
+               "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/lane4_gp33_Cl13Memory_ArmRechallenge/outs/fragments.tsv.gz",
+               "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/cell_ranger_outs/lane5_Endogenous_ArmRechallenge/outs/fragments.tsv.gz"
+                )
+names(frag_fles) <- c("Acute_d160_gp33pos" , "Chronic_d160_gp33pos", "Chronic_d21_gp33pos" , "Chronic_d21_gp33neg", 
+                      "AcuteMemory_ArmRechallengeDay7_gp33pos", "ChronicMemory_ArmRechallengeDay7_gp33pos" , "Endogenous_ArmRechallengeDay7_TotalCD8")
+
+ArrowFiles <- createArrowFiles(
+  inputFiles = frag_fles,
+  sampleNames = names(frag_fles),
+  filterTSS = 4, #Dont set this too high because you can always increase later
+  filterFrags = 1000, 
+  addTileMat = TRUE,
+  addGeneScoreMat = TRUE
+)
+```

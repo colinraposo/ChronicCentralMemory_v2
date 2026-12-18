@@ -1,0 +1,351 @@
+# load common libraries + load SO + set colors
+```{r}
+library(tidyverse) 
+library(Seurat)
+library(RColorBrewer)
+library(viridis)
+library(cowplot)
+library(ggridges)
+library(ggrepel)
+library(data.table)
+library(ComplexHeatmap)
+library(ggpubr)
+library(ComplexHeatmap)
+library(circlize)
+library(rstatix)
+
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Manuscripts/Chronic Memory Cell/Analysis - revision/fig 1 - scRNA:TCR analysis"
+
+so <- readRDS(paste0(path, "/99_SeuratObjects/CR119_RPCA_ClusteredSeruatObj_CR119andCR82_Gp33pos_clustersID.rds"))
+
+outs <- paste0(path, "/01_scAnalysis/outs")
+
+
+# palette
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem_1" = "#f8a523",
+  "Tem_2" = "#f6d13a",
+  "Tex-Term" = "#b31e0e",
+  "Tex-Int" = "#de311e",
+  "Tex-KLR" = "#E27E73",
+  "Tex-ISG" = "#a0a1d1",
+  "Tex-Prog" = "#a94d9a",
+  "Prolif" = "#e6af7c"
+  )
+
+
+group.pal <- c("Cl13 d21-26" = "#931100", "Chronic Cl13" = "#931100","Cl13 d100+" = "#ff7e79", "Cleared Cl13" = "#ff7e79", "Arm" = "#0095ff")
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+
+plot.theme.box <- theme_bw() + 
+  theme(plot.title = element_text(hjust =  0.5 , size = 14, color = "black"),
+        plot.subtitle = element_text(hjust = 0.5 , size = 10, color = "black"), 
+        axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(size = 12),
+        axis.ticks = element_line(color = "black", linewidth = 0.7), 
+        strip.background = element_blank(), strip.text = element_text(hjust = 0, size = 11),
+        panel.border = element_rect(colour = "black", linewidth = 0.7), 
+        panel.grid = element_blank()
+        )
+
+```
+
+# remove genes function
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE, mito=TRUE, histone=TRUE, ribosome=TRUE) {
+    print(paste("Before filtering:", length(features), "features"))
+
+    if (species == "human") {
+        if (tcr) {
+            features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+        }
+        if (ig) {
+            features <- features[!grepl("^IG[HLK][VDJC]", features)]
+        }
+        if (cell_cycle) {
+            features <- features[!(features %in% unlist(cc.genes))]
+        }
+        if (mito) {
+            features <- features[!grepl("^MT-", features)]
+        }
+    }
+    if (species == "mouse") {
+        if (tcr) {
+            features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+        }
+        if (tcr) {
+            features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+        }
+        if (ig) {
+            features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+        }
+        if (cell_cycle) {
+            features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+        }
+        if (mito) {
+            features <- features[!grepl("^Mt-", features)]
+        }
+      
+       if (histone) {
+            features <- features[!grepl("^Hist", features)]
+       }
+      
+       if (ribosome) {
+            features <- features[!grepl("^Rps", features)]
+       }
+      
+      if (ribosome) {
+            features <- features[!grepl("^Rpl", features)]
+        }
+      
+    }
+
+    print(paste("After filtering:", length(features), "features"))
+    
+    return(features)
+}
+```
+
+# find variable features
+```{r}
+# find variable features, and remove unwanted genes -> vf.clean
+
+DefaultAssay(so) <- "integrated"
+so <- FindVariableFeatures(so)
+vf.clean <- remove_genes(VariableFeatures(so), 
+                         species = "mouse" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T)
+
+
+```
+
+# rename cell clusters - based on DEG calculated in 1C
+```{r}
+
+# rename idents
+so@meta.data$cell_cluster <- NA
+
+so$cell_cluster[so$seurat_clusters == "0"] <-  "Tem_2"
+so$cell_cluster[so$seurat_clusters == "1"] <-  "Tcm"
+so$cell_cluster[so$seurat_clusters == "2"] <-  "Tem_1"
+so$cell_cluster[so$seurat_clusters == "3"] <-  "Tex-Term"
+so$cell_cluster[so$seurat_clusters == "4"] <-  "Tex-KLR"
+so$cell_cluster[so$seurat_clusters == "5"] <-  "Tex-Int"
+so$cell_cluster[so$seurat_clusters == "6"] <-  "Tex-Prog"
+so$cell_cluster[so$seurat_clusters == "7"] <-  "Tex-ISG"
+so$cell_cluster[so$seurat_clusters == "8"] <-  "Prolif"
+Idents(so) <- factor(so$cell_cluster,
+                           levels = c( "Tcm", "Tem_1", "Tem_2", "Tex-KLR", "Tex-Int", "Tex-Term", "Tex-Prog",  "Tex-ISG", "Prolif"))
+
+DimPlot(so, label = T)
+```
+
+# comparison of CD62L+ Cells
+```{r}
+so$keep <- "no"
+so$keep[so$Sort == "62Lpos"] <- "yes"
+DimPlot(so, group.by = "keep")
+so.62l <- subset(so, subset = keep == "yes")
+
+# seurat processing - initial
+DefaultAssay(so.62l) <- "integrated"
+so.62l <- FindVariableFeatures(so.62l)
+
+features.cd62l <- remove_genes(VariableFeatures(so.62l), species = "mouse" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T)
+so.62l <- ScaleData(so.62l, verbose = T)
+so.62l <- RunPCA(so.62l, npcs = 30, verbose = T, features = features.cd62l)
+
+so.62l <- FindNeighbors(so.62l, dims = 1:8)
+so.62l <- FindClusters(so.62l,resolution = 0.2)
+so.62l <- RunUMAP(so.62l, dims = 1:8, return.model = T)
+
+DimPlot(so.62l, group.by = "Group")
+DimPlot(so.62l)
+DefaultAssay(so.62l) <- "RNA"
+FeaturePlot(so.62l, features = c("Sell", "Pdcd1", "Cx3cr1", "Slamf6", "Tcf7", "Tox"), ncol = 3) & NoAxes() & NoLegend()
+VlnPlot(so.62l, features = c("Sell", "Pdcd1", "Cx3cr1", "Slamf6", "Tcf7", "Tox"), ncol = 3) 
+
+# some contaminating cells between groups - remove
+### c2 = TexTerm
+### c4 = EffMem
+so.62l$keep <- "yes"
+so.62l$keep[so.62l$seurat_clusters %in% c("2", "4")] <- "no"
+so.62l <- subset(so.62l, subset = keep == "yes")
+
+# seurat processing
+DefaultAssay(so.62l) <- "integrated"
+so.62l <- FindVariableFeatures(so.62l)
+
+features.cd62l <- remove_genes(VariableFeatures(so.62l), species = "mouse" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T)
+
+so.62l <- ScaleData(so.62l, verbose = T)
+so.62l <- RunPCA(so.62l, npcs = 30, verbose = T, features = features.cd62l)
+so.62l <- FindNeighbors(so.62l, dims = 1:10)
+so.62l <- FindClusters(so.62l,resolution = 0.1)
+so.62l <- RunUMAP(so.62l, dims = 1:10, return.model = T)
+
+deg.62l <- degs <- FindAllMarkers(
+  so.62l,
+  only.pos   = TRUE,
+  min.pct    = 0.1,
+  logfc.threshold = 0.25,
+  test.use   = "wilcox",
+  features = features.cd62l
+)
+
+# visualization
+DimPlot(so.62l)
+DimPlot(so.62l, group.by = "Group", cols = group.pal, pt.size = 2) & plot.theme.umap & force_panelsizes(rows = unit(3, "in"), cols = unit(3, "in"))
+
+
+so.62l@meta.data$cell_cluster[so.62l$seurat_clusters == "0"] <- "Tcm"
+so.62l@meta.data$cell_cluster[so.62l$seurat_clusters == "1"] <- "Tex-Prog"
+
+# export cluster DEGs (deg.62l was computed on seurat_clusters; add cluster names)
+deg.62l %>%
+  mutate(cell_cluster = case_when(cluster == "0" ~ "Tcm", cluster == "1" ~ "Tex-Prog")) %>%
+  write.csv(file = paste0(outs, "/3_CD62L-cluster_DEGs.csv"), row.names = FALSE)
+
+Idents(so.62l) <- "cell_cluster"
+DimPlot(so.62l, cols = clusterpal, pt.size = 2) & plot.theme.umap & force_panelsizes(rows = unit(3, "in"), cols = unit(3, "in"))
+
+DefaultAssay(so.62l) <- "RNA"
+FeaturePlot(so.62l, features = c("Sell", "Tcf7", "Tox", "Il7r"), ncol = 2, pt.size = 1.3) & 
+  scale_color_distiller(palette = "PuRd", direction = 1) & plot.theme.umap & NoLegend() & force_panelsizes(rows = unit(1.3, "in"), cols = unit(1.3, "in"))
+
+```
+
+# cluster distribution per group
+```{r}
+DimPlot(so.62l, group.by = "Group", cols = group.pal, pt.size = 1.3) & plot.theme.umap
+
+# calculate freqs
+df.freqs <- so.62l@meta.data %>% 
+  count(Group, REP, cell_cluster) %>% 
+  complete(cell_cluster, nesting(Group, REP), fill = list(n = 0)) %>% 
+  mutate(Group = case_when(
+    Group == "Cl13 d100+" ~ "Cleared Cl13",
+    Group == "Cl13 d21-26" ~ "Chronic Cl13", 
+    .default = as.character(Group) 
+  )) %>%
+  mutate(Group = factor(Group, levels = c("Chronic Cl13", "Cleared Cl13", "Arm"))) %>%
+  group_by(Group, REP) %>% 
+  mutate(freq = 100*n/sum(n)) %>%
+  ungroup()
+
+# max freq per cluster, for bracket placement
+max_freq_by_cluster <- df.freqs %>% 
+  group_by(cell_cluster) %>% 
+  summarise(max_freq = max(freq), .groups = "drop")
+
+# perform Dunn's test
+dunn_results <- df.freqs %>%
+  group_by(cell_cluster) %>%
+  dunn_test(freq ~ Group) %>%
+  filter(
+    (group1 == "Chronic Cl13" & group2 == "Cleared Cl13") |
+    (group1 == "Cleared Cl13" & group2 == "Arm")
+  ) %>%
+  group_by(cell_cluster) %>%
+  adjust_pvalue(method = "bonferroni") %>%
+  ungroup() %>%
+  mutate(
+    p_label = case_when(
+      p.adj >= 0.05 ~ "ns",
+      TRUE ~ formatC(signif(p.adj, 2), format = "g")
+    ),
+    xmin = case_when(group1 == "Chronic Cl13" ~ 1, group1 == "Cleared Cl13" ~ 2),
+    xmax = case_when(group2 == "Cleared Cl13" ~ 2, group2 == "Arm" ~ 3)
+  ) %>%
+  group_by(cell_cluster) %>%
+  mutate(
+    base_y = max_freq_by_cluster$max_freq[match(cell_cluster, max_freq_by_cluster$cell_cluster)],
+    # stagger heights: first comparison (row 1) lower, second (row 2) higher
+    y.position = base_y * (1.05 + 0.12 * (row_number() - 1))
+  ) %>%
+  ungroup()
+
+dunn_results %>% select(cell_cluster, group1, group2, xmin, xmax, y.position, p_label)
+
+ggplot(df.freqs, aes(x = Group, y = freq)) + 
+  geom_boxplot(outlier.shape = NA) + 
+  geom_jitter(width = 0.2, show.legend = F, size = 2, aes(color = Group)) + 
+  facet_wrap(~cell_cluster, scales = "free") + 
+  stat_pvalue_manual(dunn_results, label = "p_label", tip.length = 0.0,
+                      xmin = "xmin", xmax = "xmax", y.position = "y.position") +
+  plot.theme + rotate_x_text(45) + 
+  scale_color_manual(values = group.pal) + 
+  theme(strip.background = element_blank(), strip.text = element_text(size = rel(1.1))) + 
+  labs(x = element_blank(), y = "Cluster (% of CD62L+)")
+
+```
+# find degs between groups
+```{r}
+Idents(so.62l) <- "Group"
+DefaultAssay(so.62l) <- "RNA"
+
+deg.62l.group <-  FindAllMarkers(
+  so.62l,
+  only.pos   = FALSE,
+  min.pct    = 0.1,
+  logfc.threshold = 0.25,
+  test.use   = "wilcox", 
+  features = features.cd62l
+)
+
+write.csv(deg.62l.group, file = paste0(outs, "/3_CD62L-timepoint_DEGs.csv"), row.names = FALSE)
+
+deg_genes <- unique(deg.62l.group$gene)
+
+dp_data <- DotPlot(so.62l, group.by = "Group", scale = TRUE, features = deg_genes)$data
+
+avg_mat <- dp_data %>%
+  select(features.plot, id, avg.exp.scaled) %>%
+  pivot_wider(names_from = id, values_from = avg.exp.scaled) %>%
+  column_to_rownames("features.plot") 
+
+avg_mat
+
+curated_genes <- c("Pdcd1", "Tox",  "Ctla4", "Tigit", "Lag3", "Myb", "Id3", "Id2", "Il7r", "Ccr7", "Ifng", "Ccr6", "Nr4a2", "Ccr2", "Cxcr5", "Ly6c2", "Xcl1")
+mark_idx <- which(rownames(avg_mat) %in% curated_genes)
+
+gene.annot <- rowAnnotation(
+    mark = anno_mark(
+      at        = mark_idx,
+      labels    = rownames(avg_mat)[mark_idx],
+      labels_gp = gpar(fontsize = 10, fontface = "italic"),
+      link_gp   = gpar(lwd = 0.8),
+      side      = "right"))
+
+subset.annot <-  columnAnnotation(` ` = colnames(avg_mat), 
+                        col = list(` ` = group.pal),
+                        show_legend = F)
+
+ht <- Heatmap(
+  avg_mat,
+  name = "z-score",
+  col = rev(brewer.pal(9, "RdBu")),
+  cluster_rows = TRUE, cluster_columns = TRUE, 
+  show_row_names = FALSE, column_names_rot = 90,
+  width = unit(1.2, "in"), height = unit(2, "in"), 
+  column_dend_height = unit(0.2, "cm"),
+  show_row_dend = F, 
+  right_annotation = gene.annot, top_annotation = subset.annot,
+  border = T
+  
+)
+
+ht
+
+```
+
+

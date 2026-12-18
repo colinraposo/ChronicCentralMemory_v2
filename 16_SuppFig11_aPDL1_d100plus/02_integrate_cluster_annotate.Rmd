@@ -1,0 +1,512 @@
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse) 
+    library(Seurat)
+    library(RColorBrewer)
+    library(viridis)
+    library(cowplot)
+    library(data.table)
+    library(ggpubr)
+    library(ComplexHeatmap)
+    library(ggrepel)
+  })
+
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin\ Raposo\'s\ Files/Satpathy\ Lab\ Rotation/Experiments/CR120\ -\ aPDL1\ repeat"
+outs <- paste0(path, "/02_analysis_local/outs")
+
+```
+
+# helper functions
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+```
+
+# plot themes
+```{r}
+# palette
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem 1" = "#f8a523",
+  "Tem 2" = "#f6d13a",
+  "Tex-Term" = "#de311e",
+  "Tex-Prog" = "#a94d9a",
+  "ISG" = "#e6af7c"
+  )
+
+group.pal <- c("PBS" = "grey60", "aPD-L1" = "#118002")
+
+clone.pal <- c("Divergent" = "#e6af7c", 
+               "Tcm Bias" = "#65c7ca",
+               "Tem 1 Bias" = "#f8a523", 
+               "Tem 2 Bias" = "#f6d13a",
+               "Tex Bias" = "#de311e"
+               )
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        strip.background = element_rect(fill = NA),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+```
+
+# pre-processing
+```{r}
+so.list <- read_rds(paste0(path, "/99_seuratobjects/CR120_1A_DemuxedSeuratObjectList.rds"))
+
+so.list <- lapply(so.list, function(x) {
+  x <- NormalizeData(x)
+  x <- FindVariableFeatures(x, selection.method = "vst", nfeatures = 2000)
+  return(x)
+})
+
+```
+
+# integration workflow
+```{r}
+# doing integration via RPCA - best for datasets with large sets of cells that don't overlap
+
+## find overlapping features
+### remove TCR genes 
+features <- SelectIntegrationFeatures(object.list = so.list) %>% 
+  remove_genes(species = "mouse" , tcr=T, ig=F, cell_cycle=F, mito=F, histone=F, ribosome=F)
+
+## PCA run on integration features, not all features
+so.list <- lapply(so.list, FUN = function(x) {
+    x <- ScaleData(x, features = features, verbose = F)
+    x <- RunPCA(x, features = features, verbose = F)
+})
+
+## ID anchors
+anchors <- FindIntegrationAnchors(object.list = so.list, anchor.features = features, reduction = "rpca")
+
+## created integrated data set
+so <- IntegrateData(anchorset = anchors)
+
+## specify that we will perform downstream analysis on the corrected data note that the
+### original unmodified data still resides in the 'RNA' assay
+DefaultAssay(so) <- "integrated"
+
+head(so)
+
+# add cell cycle scoring
+DefaultAssay(so) <- "RNA"
+s.genes   <- cc.genes.updated.2019$s.genes   |> str_to_title()   
+g2m.genes <- cc.genes.updated.2019$g2m.genes |> str_to_title()
+so <- CellCycleScoring(so, s.features = s.genes, g2m.features = g2m.genes)
+DefaultAssay(so) <- "integrated"
+```
+
+# clustering - round 1
+```{r}
+#  =============== data processing =============== 
+DefaultAssay(so) <- "integrated"
+vf.clean <- remove_genes(VariableFeatures(so), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so <- ScaleData(so)
+so <- RunPCA(so, features = vf.clean)
+
+#  =============== clustering and dim reduction =============== 
+so <- RunUMAP(so, reduction = "pca", dims = 1:10, verbose = FALSE)
+so <- FindNeighbors(so, reduction = "pca", dims = 1:10, verbose = FALSE)
+so <- FindClusters(so, resolution = 0.3, verbose = FALSE)
+
+#  =============== visualize clustering and dim reduction =============== 
+DefaultAssay(so) <- "RNA"
+
+DimPlot(so, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+DimPlot(so, label = F, split.by = "orig.ident") & NoAxes()
+VlnPlot(so, features = c("percent.mt", "nCount_RNA", "nFeature_RNA"))
+FeaturePlot(so, features = c("Tcf7", "Slamf6", "Havcr2", "Tox", 'Cx3cr1', "Cd44"), order = F)
+
+#  ===============  find degs  =============== 
+degs1 <- FindAllMarkers(so, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, assay = "RNA", features = vf.clean)
+degs1
+
+# ============== check clone size to exclude naive cells ============== 
+umap.df <- data.frame(so@meta.data, umap1 = Embeddings(so, "umap")[,1], umap2 = Embeddings(so, "umap")[,2])
+
+umap.df %>% group_by(cdr3s_nt) %>% mutate(clonesize = n()) %>% ggplot(aes(x = umap1, y = umap2, color = clonesize)) + geom_point(size = 0.4) + theme_void()
+umap.df %>% group_by(cdr3s_nt) %>% mutate(clonesize = n()) %>% ggplot(aes(x = seurat_clusters, y = clonesize)) + geom_boxplot() + geom_jitter() + scale_y_log10()
+
+DimPlot(so, label = T)
+```
+
+# clustering - round 2
+```{r}
+# ============== subset out "bad" cells ============== 
+# C2 and C6 appear to be contaminating irrelevant cells and naive (known in sort that there was relatively low purity)
+# C7 has effector genes + MHC-2 likely doublets 
+# also accidentally kept in doublets from multiseq -> remove those
+
+so@meta.data$keep <- "Yes"
+so@meta.data$keep[so@meta.data$seurat_clusters %in% c("2", "6", "7")] <- "No"
+so@meta.data$keep[so@meta.data$multiseq_class == "Doublet"] <- "No"
+so@meta.data$keep[is.na(so@meta.data$multiseq_class)] <- "No"
+so@meta.data$group <- substr(so@meta.data$multiseq_class, 0, 4)
+DefaultAssay(so) <- "integrated"
+DimPlot(so, group.by = "keep")
+so.clusters2 <- subset(so, keep == "Yes")
+
+
+#  =============== data processing =============== 
+DefaultAssay(so.clusters2) <- "integrated"
+so.clusters2 <- FindVariableFeatures(so.clusters2)    
+vf.clean2 <- remove_genes(VariableFeatures(so.clusters2), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so.clusters2 <- ScaleData(so.clusters2)
+so.clusters2 <- RunPCA(so.clusters2, features = vf.clean2)
+
+#  =============== clustering and dim reduction =============== 
+so.clusters2 <- RunUMAP(so.clusters2, reduction = "pca", dims = 1:10, verbose = FALSE)
+so.clusters2 <- FindNeighbors(so.clusters2, reduction = "pca", dims = 1:10, verbose = FALSE)
+so.clusters2 <- FindClusters(so.clusters2, resolution = 0.3, verbose = FALSE)
+
+#  =============== visualize clustering and dim reduction =============== 
+DefaultAssay(so.clusters2) <- "RNA"
+DimPlot(so.clusters2, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+FeaturePlot(so.clusters2, features = c("Tcf7", "Slamf6", "Havcr2", "Tox", 'Cx3cr1', "Cd44"), order = F)
+
+degs2 <- FindAllMarkers(so.clusters2, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, assay = "RNA", features = vf.clean)
+
+VlnPlot(so.clusters2, features = c("percent.mt", "nCount_RNA", "nFeature_RNA"))
+```
+
+# clustering - round 3
+```{r}
+# ============== subset out "bad" cells ============== 
+# C5 - low nfeatures and also tiny cluster expressing only effector genes
+
+so.clusters2@meta.data$keep <- "Yes"
+so.clusters2@meta.data$keep[so.clusters2@meta.data$seurat_clusters %in% c("5")] <- "No"
+DefaultAssay(so.clusters2) <- "integrated"
+DimPlot(so.clusters2, group.by = "keep")
+so.clusters3 <- subset(so.clusters2, keep == "Yes")
+
+
+#  =============== data processing =============== 
+DefaultAssay(so.clusters3) <- "integrated"
+so.clusters3 <- FindVariableFeatures(so.clusters3)    
+vf.clean3 <- remove_genes(VariableFeatures(so.clusters3), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so.clusters3 <- ScaleData(so.clusters3)
+so.clusters3 <- RunPCA(so.clusters3, features = vf.clean3)
+
+#  =============== clustering and dim reduction =============== 
+so.clusters3 <- RunUMAP(so.clusters3, reduction = "pca", dims = 1:12, verbose = FALSE)
+so.clusters2 <- FindNeighbors(so.clusters3, reduction = "pca", dims = 1:12, verbose = FALSE)
+so.clusters3 <- FindClusters(so.clusters3, resolution = 0.3, verbose = FALSE)
+
+#  =============== visualize clustering and dim reduction =============== 
+DefaultAssay(so.clusters3) <- "RNA"
+DimPlot(so.clusters3, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+FeaturePlot(so.clusters3, features = c("Tcf7", "Slamf6", "Havcr2", "Tox", 'Cx3cr1', "Cd44"), order = F)
+
+degs3 <- FindAllMarkers(so.clusters3, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, assay = "RNA", features = vf.clean)
+
+#  =============== prog and cm will not separate so subset and recluster =============== 
+
+so.tcf <- so.clusters3 %>% subset(seurat_clusters == "3")
+DefaultAssay(so.tcf) <- "integrated"
+so.tcf <- FindVariableFeatures(so.tcf)
+vf.tcf <- remove_genes(VariableFeatures(so.tcf), species = "mouse",tcr = T, ig = F, cell_cycle = T, mito = T, histone = T, ribosome = T)
+so.tcf <- ScaleData(so.tcf)
+so.tcf <- RunPCA(so.tcf, features = vf.tcf)
+
+so.tcf <- FindNeighbors(so.tcf, reduction = "pca", dims = 1:10, verbose = FALSE)
+so.tcf <- FindClusters(so.tcf, resolution = 0.1, verbose = FALSE)
+
+DimPlot(so.tcf, group.by = "seurat_clusters", label = TRUE, repel = TRUE, pt.size = 0.3) 
+
+DefaultAssay(so.tcf) <- "RNA"
+FeaturePlot(so.tcf, features = c("Pdcd1", "Sell", "Tox", "Slamf6", "Ifi27l2a", "Lag3"), order = F) & NoLegend() & NoAxes()
+tcf.markers <- FindAllMarkers(so.tcf,  only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, assay = "RNA", features = vf.clean)
+tcf.markers
+
+cm.bars <- rownames(so.tcf@meta.data)[so.tcf$seurat_clusters %in% c("0")]
+prog.bars <- rownames(so.tcf@meta.data)[so.tcf$seurat_clusters %in% c("1")]
+
+# ===== rename clusters based on marker genes and re-clustered tcf cells ========================
+so.clusters3@meta.data$cell_cluster <- NA
+so.clusters3@meta.data$cell_cluster[so.clusters3$seurat_clusters == "0"] <- "Tem 1"
+so.clusters3@meta.data$cell_cluster[so.clusters3$seurat_clusters == "1"] <- "Tem 2"
+so.clusters3@meta.data$cell_cluster[so.clusters3$seurat_clusters == "2"] <- "Tex-Term"
+so.clusters3@meta.data$cell_cluster[so.clusters3$seurat_clusters == "3" & rownames(so.clusters3@meta.data) %in% cm.bars] <- "Tcm"
+so.clusters3@meta.data$cell_cluster[so.clusters3$seurat_clusters == "3" & rownames(so.clusters3@meta.data) %in% prog.bars] <- "Tex-Prog"
+so.clusters3@meta.data$cell_cluster[so.clusters3$seurat_clusters == "4"] <- "ISG"
+
+so.clusters3@meta.data$cell_cluster <- factor(so.clusters3$cell_cluster, levels = names(clusterpal))
+
+DimPlot(so.clusters3, group.by = "cell_cluster")
+Idents(so.clusters3) <- factor(so.clusters3$cell_cluster, levels = names(clusterpal))
+
+degs4 <- FindAllMarkers(so.clusters3, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25, assay = "RNA", features = vf.clean3)
+write.csv(degs4, file = file.path(outs, "4_ClusterDEGS.csv"))
+
+DimPlot(so.clusters3, cols = clusterpal, split.by = "group")
+
+saveRDS(so.clusters3, paste0(path, "/99_seuratobjects/CR120_3_ClusteredSeuratObjectList.rds"))
+```
+
+# differences in groups
+```{r}
+so.clusters3 <- read_rds(paste0(path, "/99_seuratobjects/CR120_3_ClusteredSeuratObjectList.rds"))
+
+# first change group names =================
+so.clusters3$group[so.clusters3$group == "aPDL"] <- "aPD-L1"
+so.clusters3$group[so.clusters3$group == "Ctrl"] <- "PBS"
+so.clusters3$group <- factor(so.clusters3$group, levels = c("PBS", "aPD-L1"))
+
+
+# dim reduction plots - with bars ======================
+umap.df <- data.frame(so.clusters3@meta.data,  so.clusters3@reductions$umap@cell.embeddings)
+
+umap.df
+
+# vector of groups
+var.list <- c("PBS", "aPD-L1") 
+
+plots <- lapply(var.list, function(x) {
+  subset <- umap.df %>% subset(group == x)
+  umap <- ggplot(umap.df, aes(x = umap_1, y = umap_2)) +
+    geom_point(color = "grey90", size = 0.3) +
+    geom_point(data = subset, size = 0.3, aes(color = cell_cluster)) + 
+    ggtitle(x) + 
+    scale_color_manual(values = clusterpal)  + plot.theme.umap + NoLegend()
+  
+})
+
+plot.umap <- do.call(plot_grid, c(plots, ncol = 2))
+
+# plot frequencies ==========================
+plot.bar <-so.clusters3@meta.data %>% count(group, cell_cluster) %>%
+  group_by(group) %>% mutate(n = 100*n /sum(n)) %>%
+  ggplot(aes(x = group, y = n, fill = cell_cluster)) + geom_col() + scale_fill_manual(values = clusterpal) + 
+  plot.theme + scale_y_continuous(expand = expansion(mult = c(0, 0.05))) + 
+  labs(y = "% of cells", x = " ", title = " ") & NoLegend()
+
+
+plot_grid(plot.umap, plot.bar, rel_widths = c(2,1))
+ggsave(filename = "4_clusterdist.pdf", path = outs, height = 3, width = 7)
+
+# Fisher's exact tests =======================
+cluster_fisher <- so.clusters3@meta.data %>% 
+  count(group, cell_cluster) %>%
+  tidyr::complete(group, cell_cluster, fill = list(n = 0)) %>%
+  group_by(cell_cluster) %>%
+  summarise(
+    p_value = {
+      this_cluster <- cur_data()
+      total_by_group <- so.clusters3@meta.data %>% count(group) %>% rename(total = n)
+      tab <- this_cluster %>% 
+        left_join(total_by_group, by = "group") %>%
+        mutate(other = total - n) %>%
+        select(n, other) %>%
+        as.matrix()
+      fisher.test(tab)$p.value
+    },
+    .groups = "drop"
+  ) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  mutate(
+    label = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  )
+
+cluster_fisher
+
+```
+# calculate intracluster DEGs between PBS and aPDL1
+```{r}
+# set up groups
+group1 <- "PBS"
+group2 <- "aPD-L1"
+
+clusters <- levels(as.factor(so.clusters3$cell_cluster))
+
+get_cluster_degs <- function(cl, obj, group1, group2) {
+  
+  message("Running DEGs for cluster: ", cl)
+  
+  sub <- subset(obj, idents = cl)
+  Idents(sub) <- "group"
+  
+  markers <- FindMarkers(
+    sub,
+    ident.1 = group1,
+    ident.2 = group2,
+    test.use = "wilcox",
+    logfc.threshold = 0.25,
+    features = vf.clean, 
+    assay = "RNA"
+  )
+  
+  markers$gene <- rownames(markers)
+  markers$cell_cluster <- cl
+  rownames(markers) <- NULL
+  markers$direction <- ifelse(markers$avg_log2FC > 0, group1, group2)
+  return(markers)
+}
+
+deg_list <- lapply(clusters, get_cluster_degs, obj = so.clusters3, group1 = group1, group2 = group2)
+
+# filter on P<0.01
+deg_sig <- do.call(rbind, deg_list) %>% filter(p_val_adj < 0.01)
+write.csv(deg_sig, file = file.path(outs, "4_IntraclusterClusterDEGS.csv"))
+
+
+# count DEGs per cluster
+deg.counts <- deg_sig %>% count(cell_cluster, direction) 
+deg.sum <- deg_sig %>% count(cell_cluster)
+
+ggplot(deg.counts, aes(x = n, 
+                       y = fct_reorder(cell_cluster, n))) + 
+  geom_col(aes(fill = cell_cluster, alpha = direction), show.legend = F) + 
+  geom_text(data = deg.sum, aes(label = n, x = n + 10)) +
+  plot.theme +  
+  scale_fill_manual(values = clusterpal) + 
+  labs(x = "# of DEGs (aPD-L1 vs PBS)", y = "Cell Cluster", title = "100+ dpi") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05)), limits = c(0,180)) + 
+  scale_alpha_manual(values = c(0.7,1))
+
+
+```
+# clone behaviors
+```{r}
+
+so.clusters3@meta.data$clone_id <- paste(so.clusters3$group, so.clusters3$cdr3s_nt, sep = "__")
+
+exp.clones <- so.clusters3@meta.data %>% filter(chains =="ab") %>% dplyr::count(clone_id) %>% filter(n > 3) 
+
+clone.sizes <- so.clusters3@meta.data %>% filter(chains =="ab") %>% dplyr::count(clone_id) %>% 
+  mutate(freq=n/sum(n)) %>% 
+  filter(clone_id %in% exp.clones$clone_id) %>% 
+  ungroup() %>% select(clone_id, freq)
+
+clone.df <- so.clusters3@meta.data %>% filter(clone_id %in% exp.clones$clone_id) %>% 
+  dplyr::count(cell_cluster, clone_id) %>%
+  group_by(clone_id) %>% mutate(n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster, values_from = n) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0))) %>% 
+  left_join(clone.sizes) %>% rename("CloneSize" = "freq") 
+
+clone.df
+
+# cluster clones based on clone proportions
+set.seed(22)
+clusters <- kmeans(clone.df %>% select(-c(clone_id, CloneSize)), centers = 6)
+clone.df$Clone_Behavior <- clusters$cluster
+clone.df
+# rename clusters
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "4"] <- "Tem 1 Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "1"] <- "Tem 1 Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "6"] <- "Tem 2 Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "3"] <- "Divergent"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "2"] <- "Tcm Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "5"] <- "Tex Bias"
+
+# heatmaps
+clone.df <- clone.df %>% separate(clone_id, into = c("group", "cdr3s_nt"), sep = "__")
+
+top.annot <- columnAnnotation(` ` = colnames(clone.df %>% select(-c(cdr3s_nt,  Clone_Behavior, CloneSize, group))), 
+                              col = list(` ` = clusterpal), show_legend = F)
+right.annot <- rowAnnotation(` ` = clone.df$group, 
+                              col = list(` ` = group.pal), show_legend = T)
+
+clone.hm <- clone.df %>% select(-c(cdr3s_nt,  Clone_Behavior, CloneSize, group)) %>% 
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col= brewer.pal(9, "Purples"), 
+          row_split = clone.df$Clone_Behavior,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0, 
+          width = unit(6, "cm"), height = unit(7, "cm"), column_dend_height = unit(0.2, "cm"),
+          top_annotation = top.annot, right_annotation = right.annot, 
+          column_title = paste0('100+ dpi (n=', length(clone.df$group), ' clones >3 cells)')
+          )
+
+pdf(file = paste0(outs, "/4_clonehm.pdf"))
+clone.hm
+dev.off()
+
+```
+# clone count per group
+```{r}
+clone.df %>% count(group, Clone_Behavior) %>% mutate(group = factor(group, levels = c("PBS", "aPD-L1"))) %>%
+  group_by(group) %>% mutate(n = n / sum(n)) %>%
+  ggplot(aes(x = group, y = 100*n, fill = Clone_Behavior)) + 
+  geom_col() +
+  scale_fill_manual(values = clone.pal) + 
+  plot.theme + scale_y_continuous(expand = expansion(mult = c(0, 0.05))) + 
+  labs(y = "% of clones", x = element_blank()) 
+
+ggsave(filename = "3_clone_proporitions.pdf", path = outs, height = 3, width = 4)
+
+
+# Fisher's exact test on the full group x cluster contingency table
+contingency_tab <- clone.df %>% 
+  count(group, Clone_Behavior) %>% 
+  tidyr::pivot_wider(names_from = Clone_Behavior, values_from = n, values_fill = 0) %>%
+  tibble::column_to_rownames("group") %>%
+  as.matrix()
+
+fisher_overall <- fisher.test(contingency_tab)
+fisher_overall
+
+cluster_fisher <- clone.df %>% 
+  count(group, Clone_Behavior) %>%
+  tidyr::complete(group, Clone_Behavior, fill = list(n = 0)) %>%
+  group_by(Clone_Behavior) %>%
+  summarise(
+    p_value = {
+      this_cluster <- cur_data()
+      total_by_group <- clone.df %>% count(group) %>% rename(total = n)
+      tab <- this_cluster %>% 
+        left_join(total_by_group, by = "group") %>%
+        mutate(other = total - n) %>%
+        select(n, other) %>%
+        as.matrix()
+      fisher.test(tab)$p.value
+    },
+    .groups = "drop"
+  ) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  mutate(
+    label = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  )
+
+print(cluster_fisher)
+```
+

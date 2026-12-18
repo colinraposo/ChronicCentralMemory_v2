@@ -1,0 +1,106 @@
+# load libraries, create archr project
+```{r}
+library(ArchR)
+library(tidyverse)
+library(ggpubr)
+library(cowplot)
+
+addArchRThreads(threads = 22) 
+addArchRGenome("mm10")
+
+setwd("~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/analysis_d160TetPos/")
+
+outs <- "~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/analysis_d160TetPos/outs/1_Project_to_Peaks"
+
+arrows <- paste0("~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/processing_arrow_files/", c("Chronic_d160_gp33pos.arrow", "Acute_d160_gp33pos.arrow"))
+
+proj  <- ArchRProject(
+  ArrowFiles = arrows, 
+  outputDirectory = "ArchR_Output_Directory",
+  copyArrows = TRUE #This is recommended so that if you modify the Arrow files you have an original copy for later usage.
+)
+
+```
+# set plot theme
+```{r}
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        panel.border = element_rect(colour = "black", fill=NA, linewidth = 0.5, color = "grey80"),
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+```
+
+# Initial Clustering
+```{r}
+proj <- addIterativeLSI(ArchRProj = proj, useMatrix = "TileMatrix", name = "IterativeLSI",force=TRUE)
+proj <- addClusters(input = proj, reducedDims = "IterativeLSI", force=TRUE,name="Clusters", resolution = 0.4)
+proj <- addUMAP(ArchRProj = proj, reducedDims = "IterativeLSI", force=TRUE,name="UMAP")
+p1 <- plotEmbedding(ArchRProj = proj, colorBy = "cellColData", name = "Sample", embedding = "UMAP")
+p2 <- plotEmbedding(ArchRProj = proj, colorBy = "cellColData", name = "Clusters", embedding = "UMAP")
+
+plot_grid(p1,p2)
+
+```
+# remove naive cells (Cluster 1 - known contamination in sorting)
+```{r}
+
+markerGenes <- c("Pdcd1" , "Cd44" , "Sell", "Tcf7", "Tox", "Tbx21")
+
+# feature plots on gene score
+p1 <- mclapply(markerGenes, function(x) {
+  plotEmbedding(proj, colorBy = "GeneScoreMatrix", name = x, embedding = "UMAP", size = 1, plotAs = "points") +
+    plot.theme + ggtitle(x) + theme(legend.position = "none")
+})
+
+do.call(plot_grid, c(list(ncol = 3),p1))
+
+ggsave("naive_makers.pdf" , path = outs)
+
+plotEmbedding(ArchRProj = proj, colorBy = "cellColData", name = "Clusters", embedding = "UMAP")
+
+# remove naive cluster
+proj_cleaned <- subset(proj, proj$Clusters != "C1")
+```
+
+# re-cluster cells with naives removed 
+```{r}
+
+proj_cleaned <- addIterativeLSI(ArchRProj = proj_cleaned, useMatrix = "TileMatrix", name = "IterativeLSI",force=TRUE)
+proj_cleaned <- addClusters(input = proj_cleaned, reducedDims = "IterativeLSI", force=TRUE,name="Clusters", resolution = 0.4)
+proj_cleaned <- addUMAP(ArchRProj = proj_cleaned, reducedDims = "IterativeLSI", force=TRUE,name="UMAP")
+p1 <- plotEmbedding(ArchRProj = proj_cleaned, colorBy = "cellColData", name = "Sample", embedding = "UMAP")
+p2 <- plotEmbedding(ArchRProj = proj_cleaned, colorBy = "cellColData", name = "Clusters", embedding = "UMAP")
+
+plot_grid(p1,p2)
+
+ggsave("cluster_naive_removed.pdf" , path = outs)
+
+```
+
+# visualize clustering
+```{r}
+archr.pal <- ArchRPalettes$stallion
+names(archr.pal) <- NULL
+
+df1 <- as.data.frame(getCellColData(proj_cleaned, select=c("Sample", "Clusters")))
+colnames(df1) <- c("Sample", "Cluster")
+
+p1 <- df1 %>% count(Sample, Cluster) %>% 
+  ggplot(aes(x = Sample, y = n , fill = Cluster)) + 
+  geom_col() +
+  scale_fill_manual(values = archr.pal)  + rotate_x_text(45)
+
+p2 <- df1 %>% count(Sample, Cluster) %>% 
+  ggplot(aes(x = Cluster, y = n , fill = Sample)) + 
+  geom_col() +
+  scale_fill_manual(values = archr.pal) 
+
+plot_grid(p1, p2, rel_widths = c(1,2))
+
+ggsave("cluster_freq.pdf" , path = outs)
+
+saveArchRProject(proj_cleaned)
+```
+

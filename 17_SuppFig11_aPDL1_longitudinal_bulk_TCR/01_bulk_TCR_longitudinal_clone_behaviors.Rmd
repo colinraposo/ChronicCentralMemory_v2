@@ -1,0 +1,360 @@
+## load libraries 
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse) 
+  library(ComplexHeatmap)
+  library(cowplot)
+  library(ggpubr)
+  library(readxl)
+  library(RColorBrewer)
+  library(MetBrewer)
+  library(ggsankey)
+  library(viridis)
+})
+```
+
+## set directories and plot aesthetics
+```{r}
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR103 - clone tracing - aPDL1 treatment impact on chronic memory + repeat clone tracing (24.04.09)"
+outs <- paste0(path, "/bTCR_analysis/outs")
+
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), 
+                                      strip.background = element_rect(fill = "transparent"), strip.text = element_text(size = 14)
+                                      )
+```
+
+# plot aesthetics
+```{r}
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem_1" = "#f8a523",
+  "Tem_2" = "#f6d13a",
+  "Tex-Term" = "#b31e0e",
+  "Tex-Int" = "#de311e",
+  "Tex-KLR" = "#E27E73",
+  "Tex-ISG" = "#a0a1d1",
+  "Tex-Prog" = "#a94d9a",
+  "Prolif" = "#e6af7c"
+  )
+
+group.pal <- c("PBS" = "grey60", "Ctrl" = "grey60", "aPD-L1" = "#118002", "aPDL1" = "#118002")
+
+clone.pal <- c(
+  "Prog:CM" = "#65c7ca",
+  "KLR:Tem" = "#f8a523",
+  "KLR:Divergent" = "#E27E73",
+  "Int:Tem" = "#f6d13a",
+  "Int:Divergent" = "#de311e"
+)
+
+```
+
+
+
+# import bTCR-seq data
+```{r}
+# Specify the directory path and get all files in the directory
+bTCR_datapath <- paste0(path, "/bTCR_rawdata/RawData")
+
+samples <- list.dirs(path = bTCR_datapath, full.names = FALSE, recursive = FALSE)
+
+# read in all csvs and append sample ID
+bTCR_raw_list <- lapply(samples, function(x){
+  sample.id <- substr(x, 1, 6) # numeric sample id is in the beginning of the folder name
+  path <- paste0(bTCR_datapath, "/", x, "/" , sample.id , "_pep.csv")
+  data <- read.csv(path)
+  data$Sample.id <- sample.id
+  return(data)
+  })
+
+# append all TCR raw data together
+bTCR_rawdata <-  do.call(rbind, bTCR_raw_list)
+
+# read in sample IDs and append to bTCR_rawdata
+sample.id <- read.csv(paste0(path, "/bTCR_rawdata/SampleInfo.csv")) %>% select(Sample, Sample.id)
+
+bTCR_rawdata <- merge(bTCR_rawdata, sample.id, by = "Sample.id") %>% 
+  mutate(CDR3.nuc.= toupper(CDR3.nuc.)) # make CDR3 all upper case to simplify later steps
+
+# remove positive controls and tetramer sorts
+bTCR_rawdata <- filter(bTCR_rawdata, !Sample %in% c("posctrl_iRm20210516_816", "posctrl_iRm20210516_810", "C103_GP33neg", "C103_GP33neg_r", "C103_GP33pos", "C103_GP33pos_r"))
+
+bTCR_rawdata$Sample %>% table
+bTCR_rawdata %>% head()
+
+# select only the cdr3 and count columns
+cdr3.df <- bTCR_rawdata %>% select(CDR3.nuc. , copy, Sample) %>%
+  mutate(Rep = ifelse(substr(Sample , nchar(Sample) -1, nchar(Sample)) == "_r", "R2", "R1")) %>%  # add replicate column
+  mutate(Sample = ifelse(Rep == "R2", substr(Sample, 1, nchar(Sample) -2), Sample))  # remove replicate from sample ID
+
+```
+
+# check qc and average the bTCR-seq data across technical replicates
+```{r}
+# QC check on replicate samples
+## replicates are highly concordant; the exception is d21 Prog (few cells)
+cdr3.df %>% pivot_wider(id_cols = c(CDR3.nuc. , Sample), values_from = copy, names_from = Rep, values_fn = {sum}) %>%
+  mutate(across(everything(), ~ ifelse(is.na(.), 0, .))) %>%
+  ggplot(aes(x = R1, y = R2)) + 
+    geom_point(alpha = .5, size = 0.5) + 
+    geom_smooth(method = "lm", color = "red", fill = "transparent") +
+    facet_wrap(~Sample, scales = "free") + 
+    stat_cor() + scale_x_log10() + scale_y_log10() + theme_bw() + ggtitle("all clones")
+
+# average clone counts across replicates
+## make vector only where clone is in both replicates
+both.rep.clones <- cdr3.df %>% pivot_wider(id_cols = c(CDR3.nuc. , Sample), values_from = copy, names_from = Rep, values_fn = {sum}) %>%
+  mutate(across(everything(), ~ ifelse(is.na(.), 0, .))) %>% 
+  filter(R1 >0, R2 > 0) %>% 
+  select(CDR3.nuc.) %>% c()
+
+## create new clone.df with average reads per sample
+clone.df <- cdr3.df %>% filter(CDR3.nuc. %in% both.rep.clones$CDR3.nuc.) %>% # remove positive control, select only shared clones
+  group_by(Rep, Sample, CDR3.nuc.) %>% mutate(ReadFrac = sum (copy)) %>% ungroup() %>% # any TCRs with the same CDR3 add together
+  group_by(Rep, Sample) %>% mutate(ReadFrac = copy / sum (copy)) %>% # convert copies to fraction of reads
+  ungroup() %>% group_by(Sample, CDR3.nuc.) %>% select(-c(Rep, copy)) %>% summarise(ReadFrac = mean(ReadFrac)) %>% # average read fraction between the two reads
+  dplyr::rename(TRB_CDR3 = "CDR3.nuc.")
+
+# add in cell numbers from sort - adjust the read fractions to cell # 
+sampleinfo <- read_xlsx(paste0(path, "/C103_CellNumberForbTCR.xlsx")) %>%
+  mutate(Sample = str_replace_all(Sample, " ", "_")) %>% select("Sample", "ActualCellNumbner_FlowData", "SortedCellNumber") %>%
+  dplyr::rename(TotalCellNumber = "ActualCellNumbner_FlowData")
+
+clone.df <- merge(clone.df, sampleinfo, by = "Sample") %>% 
+  mutate(Count = ReadFrac * TotalCellNumber) %>% 
+  mutate(Count_Sort = ReadFrac * SortedCellNumber) %>%
+  ungroup()
+
+# separate DF for all phenotype sorting vs tet sorting
+## mutate sample ID into more useful metadata
+## add total clone size and group into TCR
+clone.df.pheno <- clone.df %>% 
+  separate(Sample, into = c('experiment', 'dpi', 'group', 'sort')) %>% 
+  group_by(TRB_CDR3, dpi, group) %>% mutate(CloneSize = sum(Count)) %>% mutate(CloneSize_Sort = sum(Count_Sort))%>% ungroup() %>%
+  mutate(sort = ifelse(sort == 'cTcm', 'Tcm', paste0("Tex-", sort)), 
+          sort = ifelse(sort == 'Tex-Int' & dpi == "d100", 'Tem_2', sort),
+          sort = ifelse(sort == 'Tex-KLR'& dpi == "d100", 'Tem_1', sort))
+
+
+clone.df.pheno$sort %>% unique()
+
+clone.df.pheno %>% ggplot(aes(x = CloneSize_Sort, y = CloneSize)) + 
+  geom_point(aes(color = dpi)) + 
+  geom_hline(yintercept = 50) + geom_vline(xintercept = 5) + 
+  scale_y_log10() + scale_x_log10() 
+
+clone.df.pheno
+
+```
+
+# select clones that are shared across all 3 timepoints & find longitudinal clonal behaviors
+```{r}
+d21.clones <- clone.df.pheno %>% filter(CloneSize_Sort > 20, dpi == "d21") %>% mutate(clone_id = paste(group, TRB_CDR3, sep = "__"))
+d35.clones <- clone.df.pheno %>% filter(CloneSize_Sort > 20, dpi == "d35") %>% mutate(clone_id = paste(group, TRB_CDR3, sep = "__"))
+d100.clones <- clone.df.pheno %>% filter(CloneSize_Sort > 20, dpi == "d100") %>% mutate(clone_id = paste(group, TRB_CDR3, sep = "__"))
+
+shared_clones <- Reduce(intersect, list(d21.clones$clone_id, d35.clones$clone_id, d100.clones$clone_id))
+
+longitudinal.clones <- bind_rows(
+  d21.clones %>% filter(clone_id %in% shared_clones),
+  d35.clones %>% filter(clone_id %in% shared_clones),
+  d100.clones %>% filter(clone_id %in% shared_clones)
+)
+
+# calculate subsets frequency of each timepoint
+long.freqs <- longitudinal.clones %>% mutate(freq = Count/CloneSize) %>% select(clone_id, group, dpi, sort, freq) %>% 
+  mutate(temp = paste(dpi, sort, sep = "_")) %>% select(-c(dpi, sort)) %>% 
+  pivot_wider(names_from = temp, values_from = freq, values_fill = 0)
+
+# cluster with k means (all timepoints)
+set.seed(4)
+clusters <- long.freqs %>% select(-c(clone_id, group)) %>% kmeans(centers = 5)
+
+long.freqs$cluster <- paste0("C_",clusters$cluster)
+long.freqs$cluster[clusters$cluster == "1"] <- "KLR:Tem"
+long.freqs$cluster[clusters$cluster == "2"] <- "KLR:Divergent"
+long.freqs$cluster[clusters$cluster == "3"] <- "Int:Tem"
+long.freqs$cluster[clusters$cluster == "4"] <- "Prog:CM"
+long.freqs$cluster[clusters$cluster == "5"] <- "Int:Divergent"
+
+
+hm.mat <- long.freqs %>% column_to_rownames("clone_id") %>% select(-c(group, cluster))
+
+col_days <- colnames(hm.mat) %>%
+  sub("^d(\\d+)_.*", "\\1", .) %>%
+  as.numeric() %>%
+  {ifelse(. == 100, paste0(., "+ dpi"), paste0(., " dpi"))}
+  
+col_days <- factor(col_days, levels = c("21 dpi", "35 dpi", "100+ dpi"))
+
+row.annot  <- rowAnnotation(` ` = hm.mat %>% rownames_to_column("id") %>% separate(id, into = c("group", "clone"), sep = "__") %>% .$group,
+                              col = list(` ` = group.pal), show_legend = F)
+col.annot <- columnAnnotation(` ` =  sub("^d\\d+_", "", colnames(hm.mat)), 
+                              col = list(` ` = clusterpal), show_legend = F)
+
+
+long.hm <- Heatmap(hm.mat, name = "Frac of Clone", col = brewer.pal(9, "Purples"),
+        show_row_names = F, show_row_dend = F,
+        row_split = long.freqs$cluster,
+        column_split = col_days,
+        column_labels = sub("^d\\d+_", "", colnames(hm.mat)),
+        border = T, row_title_rot = 0, cluster_rows = T,
+        cluster_columns = F, show_heatmap_legend = F,
+        right_annotation = row.annot, top_annotation = col.annot,
+        height = unit(6, "cm"), width = unit(8, "cm")
+        )
+
+pdf(file = paste0(outs, "/16_clonehm.pdf"))
+long.hm
+dev.off()
+
+
+```
+# clone behaviors per group
+```{r} 
+
+# Fisher's exact test on the full group x cluster contingency table
+contingency_tab <- long.freqs %>% 
+  count(group, cluster) %>% 
+  tidyr::pivot_wider(names_from = cluster, values_from = n, values_fill = 0) %>%
+  tibble::column_to_rownames("group") %>%
+  as.matrix()
+
+
+fisher_overall <- fisher.test(contingency_tab)
+fisher_overall
+
+cluster_fisher <- long.freqs %>% 
+  count(group, cluster) %>%
+  tidyr::complete(group, cluster, fill = list(n = 0)) %>%
+  group_by(cluster) %>%
+  summarise(
+    p_value = {
+      this_cluster <- cur_data()
+      total_by_group <- long.freqs %>% count(group) %>% rename(total = n)
+      tab <- this_cluster %>% 
+        left_join(total_by_group, by = "group") %>%
+        mutate(other = total - n) %>%
+        select(n, other) %>%
+        as.matrix()
+      fisher.test(tab)$p.value
+    },
+    .groups = "drop"
+  ) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  mutate(
+    label = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  )
+
+print(cluster_fisher)
+
+
+long.freqs %>% count(group, cluster) %>% 
+  mutate(group = ifelse(group == "Ctrl", "PBS", "aPD-L1")) %>%
+  mutate(group = factor(group, levels = c("PBS", "aPD-L1"))) %>%
+  group_by(group) %>% mutate(n = n / sum(n)) %>%
+  ggplot(aes(x = group, y = 100*n, fill = cluster)) + 
+  geom_col() +
+  scale_fill_manual(values = clone.pal) + 
+  plot.theme + scale_y_continuous(expand = expansion(mult = c(0, 0.05))) + 
+  labs(y = "% of clones", x = element_blank()) +
+  rotate_x_text(45)
+
+
+```
+
+
+# longitudinal clone sizes
+```{r}
+# collect clone behaviors and clone sizes from above chunks
+behaviors <- select(long.freqs, clone_id, cluster) %>% separate(clone_id, into = c("group", "TRB_CDR3"))
+
+clonesizes <- longitudinal.clones %>% select(TRB_CDR3, group, dpi, CloneSize) %>%
+  distinct(TRB_CDR3, group, dpi, CloneSize, .keep_all = TRUE)
+
+clonesizes.wide <- clonesizes %>% pivot_wider(names_from = dpi, values_from = CloneSize)
+
+# merge
+size.behavior.df <- merge(clonesizes.wide, behaviors) 
+
+# calculate clonal expansion
+size.behavior.df <- size.behavior.df %>% 
+  pivot_longer(cols = c(d21, d35,d100),names_to = "dpi", values_to = "clonesize") %>% 
+  group_by(group, dpi) %>% mutate(clonefreq = clonesize/sum(clonesize)) %>% # clone frequency at time point
+  group_by(TRB_CDR3, group, cluster) %>% mutate(clonefreq_rel = clonefreq / clonefreq[dpi == "d21"]) %>% # clone frequency relative to day 21
+  ungroup() %>% 
+  mutate(dpi = factor(dpi, levels = c("d21", "d35", "d100")))
+head(size.behavior.df)
+  
+
+# Summarize mean + SEM per group/dpi/cluster, plot as colored lines with error bars
+summary.df <- size.behavior.df %>%
+  group_by(group, dpi, cluster) %>%
+  summarise(
+    mean_freq = mean(clonefreq_rel, na.rm = TRUE),
+    sem_freq = sd(clonefreq_rel, na.rm = TRUE) / sqrt(n()),
+    n = n(),
+    .groups = "drop"
+  )
+
+summary.df
+
+ggplot(summary.df, aes(x = dpi, y = mean_freq, color = group, group = group)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = mean_freq - sem_freq, ymax = mean_freq + sem_freq), width = 0.1) +
+  facet_wrap(~cluster, ncol = 5, scales = "free") +
+  labs(y = "Clone Size (Relative to 21 dpi)", x = "dpi") + 
+  scale_x_discrete(labels = ~ ifelse(.x == "d100", "100+", sub("^d", "", .x))) +
+  scale_y_log10(limits = c(0.5, 10)) +
+  plot.theme +
+  scale_color_manual(values = group.pal) 
+
+
+
+# t-test between groups at each timepoint x cluster
+ttest_results <- size.behavior.df %>%
+  filter(dpi != "d21") %>%
+  group_by(dpi, cluster) %>%
+  summarise(
+    p_value = tryCatch(
+      t.test(clonefreq_rel ~ group)$p.value,
+      error = function(e) NA_real_
+    ),
+    n_groups = n_distinct(group),
+    .groups = "drop"
+  ) %>%
+  arrange(cluster, dpi) %>%
+  group_by(cluster) %>% mutate(p_adj = p.adjust(p_value, method = "bonferroni")) # apply p adjustment to each panel
+
+print(ttest_results)
+
+
+summary.df %>% filter(cluster == "Int:Divergent")
+
+```
+
+```{r}
+long.freqs %>% 
+  filter(cluster %in% c("Int:Divergent", "Int:Tem")) %>%
+  ggplot(aes(x = cluster, y = `d35_Tex-Prog`)) + 
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(aes(color = cluster), show.legend = F, width = 0.2) + 
+  stat_compare_means(comparisons = list(c("Int:Divergent", "Int:Tem")), tip.length = 0) + 
+  plot.theme + 
+  scale_color_manual(values = clone.pal) + 
+  labs(x = element_blank(), y = "% of Clone Tex-Prog (35dpi)")
+
+
+
+long.freqs %>% group_by(cluster) %>% dplyr::summarize(Tpex = mean(`d35_Tex-Prog`))
+
+```
+
+

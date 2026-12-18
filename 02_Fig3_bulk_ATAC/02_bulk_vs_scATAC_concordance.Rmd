@@ -1,0 +1,332 @@
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse)          # dplyr, tidyr, ggplot2, readr (read_csv), tibble (rownames_to_column)
+  library(ChrAccR)            # loadDsAcc, getSamples, getInsertionSites, getDESeq2Dataset
+  library(DESeq2)             # DESeqDataSetFromMatrix, DESeq, results, size factors
+  library(GenomicRanges)      # GRanges, IRanges, countOverlaps
+  library(ComplexHeatmap)     # Heatmap
+  library(grid)               # gpar, grid.text (used in the heatmap cell_fun)
+  library(cowplot)            # theme_cowplot 
+  library(ggh4x)              # force_panelsizes
+})
+
+outs <- "~/Experiments/CR76_bATACseq_Cl13andArmMem/Analysis/6_ForPaper/revision_outs"
+
+plot.theme.pca <- theme_bw() + 
+  theme(plot.title = element_text(hjust =  0.5 , size = 14, color = "black"),
+        plot.subtitle = element_text(hjust = 0.5 , size = 10, color = "black"), 
+        axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(size = 12),
+        axis.ticks = element_line(color = "black", linewidth = 0.7), 
+        strip.background = element_blank(), strip.text = element_text(hjust = 0, size = 11),
+        panel.border = element_rect(colour = "black", linewidth = 0.7), 
+        panel.grid = element_blank()
+        )
+
+
+plot.theme.box <- theme_cowplot() + theme(
+  plot.title = element_text(hjust = 0.5, face = "plain"),
+  axis.line = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 1),
+  plot.subtitle = element_text(hjust = 0.5, face = "plain")
+  )
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"), 
+                                      strip.background = element_rect(fill = "transparent"), strip.text = element_text(size = 14),)
+
+my.pal <-  c("28 dpi: Tex-Term" = "#8a0000", 
+  "28 dpi: Tex-Int" = "#de311e", 
+  "28 dpi: Tex-KLR" = "#E27E73" ,
+  "28 dpi: Tex-Prog" = "#f285ae" , 
+  "28 dpi: Tex-Prog CD62L+" = "#a0a1d1" , 
+  "100+ dpi: cTem_1" = "#f8a523",
+  "100+ dpi: cTem_2" = "#f6d13a",
+  "100+ dpi: Tex-Prog" ="#a94d9a",
+  "100+ dpi: cTcm" = "#65c7ca", 
+  "cTem_1" = "#f8a523",
+  "cTem_2" = "#f6d13a",
+  "Tex-Prog" ="#a94d9a",
+  "cTcm" = "#65c7ca", 
+  "Arm: aTem" = "#e6af7c",
+  "Arm: aTcm" = "#03509a", 
+  "cTem1" = "#f8a523",
+  "cTem2" = "#f6d13a",
+  "TexInt" = "#de311e",
+  "TexKLR" = "#E27E73" ,
+  "aTem" = "#e6af7c"
+  
+  
+  )
+
+# get differential peaks function
+getDiffPeaks <- function(dds, dsa, group_name, group1, group2, FDR_cutoff=0.01){
+  coords <- getCoord(dsa, 'peaks')
+  diffPeaks <- results(dds, contrast = c(group_name, group1, group2)) %>% as.data.frame()
+  stopifnot(all((diffPeaks %>% rownames()) == coords@elementMetadata$name))
+  coords@elementMetadata %>% cbind(.,diffPeaks)-> coords@elementMetadata
+  coords <- coords[!is.na(coords$padj)]
+  out.coords <- coords[coords$padj<=FDR_cutoff]
+  return(out.coords[order(out.coords$log2FoldChange, decreasing = T)])
+}
+
+```
+
+# load DsATAC chromatin accessibility dataset - subset and rename samples 
+```{r}
+#output from the ATAC-seq processing pipeline
+dsa <- loadDsAcc('~/Experiments/CR76_bATACseq_Cl13andArmMem/rawdata/atac_data_filtered')
+# excluding groups
+## naive was just a control
+## d167 Term - no replicate - stats cannot be calculated
+## 62Lneg from Arm is heterogeneous and not very informative
+dsa <- dsa %>% subset(!dsa@sampleAnnot$sampleGroup %in% c("Arm_d167_Naive", "C13_d167_Term", "Arm_d167_62Lneg")) 
+
+# define groupnames
+name.df <- c("C13_d028_Term" = "28 dpi: Tex-Term",
+  "C13_d028_KLR" = "28 dpi: Tex-KLR" ,
+  "C13_d028_Int" = "28 dpi: Tex-Int" ,
+  "C13_d028_62Lneg" = "28 dpi: Tex-Prog",
+  "C13_d028_62Lpos" =  "28 dpi: Tex-Prog CD62L+",
+  
+  
+  "C13_d167_KLR" =  "100+ dpi: cTem_1",
+  "C13_d167_Int" =  "100+ dpi: cTem_2",
+  "C13_d167_62Lneg" = "100+ dpi: Tex-Prog",
+  "C13_d167_62Lpos" = "100+ dpi: cTcm",
+
+  "Arm_d167_Teff"  = "Arm: aTem",
+  "Arm_d167_62Lpos" = "Arm: aTcm") %>% as.data.frame()
+
+
+oldnames <- rownames(name.df)
+newnames <- name.df$.
+
+# rename samples by group
+dsa@sampleAnnot <- dsa@sampleAnnot %>%
+  mutate(sampleGroup = ifelse(sampleGroup %in% oldnames, newnames[match(sampleGroup, oldnames)], sampleGroup)) %>%
+  mutate(sampleId = paste(sampleGroup, substr(sampleId, 3,3), sep = "_"))
+
+```
+
+# load in cluster DAR from sc
+```{r}
+scDAR <- read_csv("~/Experiments/CR41_ChronicAndAcuteMemory_scATACseq/analysis_d160TetPos/outs/8_revision-clustering/DifferentialPeaks.csv")
+
+head(scDAR)
+```
+# create a map of single cell samples vs bulk
+```{r}
+scDAR$cluster %>% table
+
+map.df <- data.frame(
+  'sc' = c('aTem', 'cTem 1', 'cTem 2', 'Tcm 1', 'Tcm 2', 'Tex-Prog', 'Tex-Term'),
+  'bulk' = c("Arm: aTem", "100+ dpi: cTem_1", "100+ dpi: cTem_2","Arm: aTcm", "100+ dpi: cTcm","100+ dpi: Tex-Prog", NA)
+)
+
+map.df
+
+
+# drop Tex-Term from the map and the DAR table
+map.df <- map.df %>% filter(sc != "Tex-Term")
+scDAR  <- scDAR  %>% filter(cluster != "Tex-Term")
+
+table(scDAR$cluster)   # confirm it's gone and each cluster has a reasonable DAR count
+```
+
+
+```{r}
+# ---- choose which bulk samples are in the test ----
+keep_groups <- na.omit(unique(map.df$bulk))
+dsa_sub <- dsa %>% subset(dsa@sampleAnnot$sampleGroup %in% keep_groups)
+stopifnot(length(setdiff(keep_groups, dsa_sub@sampleAnnot$sampleGroup)) == 0)
+
+# ---- unique sc DAR regions as GRanges ----
+scDAR <- scDAR %>% mutate(peak_id = paste(seqnames, start, end, sep = ":"))
+u <- scDAR %>% distinct(peak_id, seqnames, start, end)
+sc_gr <- GRanges(u$seqnames, IRanges(u$start, u$end)); names(sc_gr) <- u$peak_id
+
+# ---- bulk Tn5 insertions over sc DARs ----
+samples <- getSamples(dsa_sub); n <- length(samples)
+cnt <- matrix(NA_integer_, length(sc_gr), n, dimnames = list(names(sc_gr), samples))
+t0 <- Sys.time()
+for (i in seq_len(n)) {
+  ins <- getInsertionSites(dsa_sub, samples[i])
+  if (is.list(ins)) ins <- ins[[1]]
+  cnt[, i] <- countOverlaps(sc_gr, ins)
+  message(sprintf("[%d/%d] %s | %.0fs", i, n, samples[i],
+                  as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+}
+
+# ---- size factors from ALL bulk peaks, not just the DARs ----
+dds_all <- getDESeq2Dataset(dsa_sub, regionType = "peaks", designCols = "sampleGroup")
+dds_all <- estimateSizeFactors(dds_all)
+sf <- sizeFactors(dds_all)
+coldata <- as.data.frame(colData(dds_all))
+stopifnot(identical(names(sf), colnames(cnt)),
+          identical(rownames(coldata), colnames(cnt)))
+
+# ---- one-vs-rest over the sc DARs ----
+groups <- unique(as.character(coldata$sampleGroup))
+bulk_res <- bind_rows(lapply(groups, function(g){
+  cd <- coldata %>% mutate(is_g = factor(ifelse(sampleGroup == g, "yes", "no"),
+                                         levels = c("no", "yes")))
+  dds <- DESeqDataSetFromMatrix(cnt, cd, ~ is_g)
+  sizeFactors(dds) <- sf
+  dds <- DESeq(dds, quiet = TRUE)
+  results(dds, contrast = c("is_g", "yes", "no")) %>% as.data.frame() %>%
+    rownames_to_column("peak_id") %>% mutate(bulk_group = g)
+}))
+
+head(bulk_res)
+```
+
+
+```{r}
+# =============================================================================
+# sc DAR set enrichment in bulk ATAC groups
+#   Statistic: AUC = probability that a peak from an sc cluster's DAR set has a
+#   higher bulk Wald stat (bulk group vs all other bulk groups) than a peak
+#   from the other clusters' DARs. 0.5 = no enrichment.
+#   Significance: one-sided permutation test against baseMean-matched peaks.
+# =============================================================================
+
+set.seed(1)
+n_perm <- 5000   # permutations per test (smallest possible p ~ 1/(n_perm + 1))
+n_bins <- 20     # baseMean bins used to match the null to the DARs
+min_n  <- 20     # skip clusters with fewer DARs than this
+
+# ---- 1. inputs -------------------------------------------------------------
+# bulk one-vs-rest results, one data frame per bulk group
+res_by_g <- split(bulk_res, bulk_res$bulk_group)
+
+# one DAR set (vector of peak ids) per sc cluster
+dar_sets <- scDAR %>%
+  distinct(cluster, peak_id) %>%
+  { split(.$peak_id, .$cluster) }
+sapply(dar_sets, length)   # DARs per cluster
+
+# ---- 2. test for one sc cluster vs one bulk group --------------------------
+one_test <- function(S, res){
+  res <- res[!is.na(res$stat), ]
+  inS <- res$peak_id %in% S              # is each peak in this cluster's DAR set?
+  n1 <- sum(inS); N <- nrow(res)
+  if (n1 < min_n) return(NULL)
+
+  # bin peaks by bulk baseMean, so the null matches DARs on overall accessibility
+  brks <- unique(quantile(res$baseMean, seq(0, 1, length.out = n_bins + 1)))
+  res$bin <- cut(res$baseMean, brks, include.lowest = TRUE, labels = FALSE)
+  bins <- sort(unique(res$bin))
+
+  # AUC computed from ranks (identical to Mann-Whitney U / (n1 * n2), fast to permute)
+  rk <- rank(res$stat)
+  auc_fun <- function(idx) (sum(rk[idx]) - n1 * (n1 + 1) / 2) / (n1 * (N - n1))
+
+  # observed statistics
+  obs_auc  <- auc_fun(which(inS))
+  obs_mean <- mean(res$stat[inS])
+  obs_pos  <- mean(res$stat[inS] > 0)
+
+  # null: draw peaks from outside the set with the same baseMean-bin counts as the set
+  need     <- table(factor(res$bin[inS], levels = bins))
+  pool_idx <- split(which(!inS), factor(res$bin[!inS], levels = bins))
+  null <- replicate(n_perm, {
+    idx <- unlist(lapply(seq_along(bins), function(k){
+      p <- pool_idx[[k]]
+      if (need[k] == 0 || length(p) == 0) return(NULL)
+      p[sample.int(length(p), need[k], replace = need[k] > length(p))]
+    }))
+    if (length(idx) != n1) c(NA, NA, NA)
+    else c(auc_fun(idx), mean(res$stat[idx]), mean(res$stat[idx] > 0))
+  })
+  null <- null[, !is.na(null[1, ]), drop = FALSE]
+  np <- ncol(null)
+
+  data.frame(n_DAR      = n1,
+             mean_stat  = obs_mean,
+             frac_pos   = obs_pos,
+             AUC        = obs_auc,
+             AUC_null   = mean(null[1, ]),                              # should be ~0.5
+             AUC_z      = (obs_auc - mean(null[1, ])) / sd(null[1, ]),
+             AUC_p      = (1 + sum(null[1, ] >= obs_auc)) / (np + 1),   # one-sided
+             z          = (obs_mean - mean(null[2, ])) / sd(null[2, ]),
+             perm_p     = (1 + sum(null[2, ] >= obs_mean)) / (np + 1),
+             perm_p_pos = (1 + sum(null[3, ] >= obs_pos)) / (np + 1))
+}
+
+# ---- 3. run every sc cluster x bulk group pair -----------------------------
+pairs <- expand.grid(sc_cluster = names(dar_sets), bulk_group = names(res_by_g),
+                     stringsAsFactors = FALSE)
+t0 <- Sys.time()
+conc <- bind_rows(lapply(seq_len(nrow(pairs)), function(i){
+  out <- one_test(dar_sets[[pairs$sc_cluster[i]]], res_by_g[[pairs$bulk_group[i]]])
+  message(sprintf("[%d/%d] %s vs %s | %.0fs", i, nrow(pairs),
+                  pairs$sc_cluster[i], pairs$bulk_group[i],
+                  as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+  if (is.null(out)) NULL else cbind(pairs[i, ], out)
+}))
+
+# ---- 4. flag the expected pairs from map.df, then correct for multiple tests
+conc <- conc %>%
+  left_join(map.df %>% filter(!is.na(bulk)) %>%
+              transmute(sc_cluster = sc, bulk_group = bulk, expected = TRUE),
+            by = c("sc_cluster", "bulk_group")) %>%
+  mutate(expected = !is.na(expected))
+
+conc$padj_all      <- p.adjust(conc$AUC_p, method = "BH")   # AUC test, BH over all cells
+conc$padj_expected <- NA_real_                              # AUC test, BH over mapped pairs only
+conc$padj_expected[conc$expected] <- p.adjust(conc$AUC_p[conc$expected], method = "BH")
+conc$perm_padj     <- p.adjust(conc$perm_p, method = "BH")  # mean-stat test (not used in plots)
+
+summary(conc$AUC_null)   # sanity check: the matched null should sit near 0.5
+conc
+
+# ---- 5. helpers for plotting -----------------------------------------------
+stars <- function(p) ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", ifelse(p < 0.05, "*", "")))
+
+# matrix (sc cluster x bulk group) of any column of conc
+mat <- function(v) conc %>% dplyr::select(sc_cluster, bulk_group, all_of(v)) %>%
+  pivot_wider(names_from = bulk_group, values_from = all_of(v)) %>%
+  column_to_rownames("sc_cluster") %>% as.matrix()
+
+# ---- 6. bar plot: one panel per sc cluster, one bar per bulk group ---------
+plot_df <- conc %>%
+  mutate(bulk_group = factor(bulk_group, levels = unique(na.omit(map.df$bulk))),
+         sc_cluster = factor(sc_cluster, levels = intersect(unique(map.df$sc), unique(sc_cluster))),
+         star  = stars(padj_all),                       # stars from the all-cells FDR
+         dev   = AUC - 0.5,                             # bars drawn as deviation from chance
+         lab_y = ifelse(dev >= 0, dev + 0.012, dev - 0.012),  # star sits just past the bar end
+         vj    = ifelse(dev >= 0, 0, 1))                # (used as hjust, text is rotated 90)
+
+p_bar <- ggplot(plot_df, aes(bulk_group, dev, fill = bulk_group)) +
+  geom_col(width = 0.75) +
+  geom_text(aes(y = lab_y, label = star, hjust = vj), size = 3, angle = 90, vjust = 0.7) +
+  geom_hline(yintercept = 0, color = "black", linewidth = 0.4) +
+  facet_wrap(~ sc_cluster, nrow = 1) +
+  scale_fill_manual(values = my.pal, name = "bATAC Sample") +
+  labs(x = element_blank(), y = "scATAC DAR enrichment (AUC)") +
+  plot.theme.box +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank()) +
+  force_panelsizes(rows = unit(1.5, "in"), cols = unit(1, "in")) +
+  scale_y_continuous(limits = c(-0.8, 0.8))
+
+p_bar
+
+
+# ---- 7. heatmap: AUC (with stars) for every cluster x bulk group -----------
+auc_m  <- mat("AUC")
+padj_m <- mat("padj_all")
+
+p_heat <- Heatmap(auc_m,
+                  name = "AUC",
+                  cluster_rows = T,
+                  cluster_columns = T,
+                  cell_fun = function(j, i, x, y, w, h, f)
+                    grid.text(sprintf("%.2f%s", auc_m[i, j], stars(padj_m[i, j])),
+                              x, y, gp = gpar(fontsize = 8)),
+                  border = T,
+                  row_title = "Single Cell Cluster",
+                  column_title = "Bulk Sample",
+                  height = unit(3, "in"), width = unit(3, "in"))
+p_heat
+```
+

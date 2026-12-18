@@ -1,0 +1,432 @@
+# load libraries
+```{r}
+library(tidyverse)
+library(RColorBrewer)
+library(ComplexHeatmap)
+library(cowplot)
+library(readr)
+library(readxl)
+library(ggpubr)
+library(ggh4x)
+library(viridis)
+library(ggbeeswarm)
+```
+
+# plot aesthetics
+```{r}
+clone.pal <- c(
+  "Tcm Bias" = "#65c7ca",
+  "cTcm Bias" = "#65c7ca",
+  "Tem 1 Bias" = "#f8a523",
+  "Tem 2 Bias" = "#f6d13a",
+  "Tex-Term Bias" = "#b31e0e",
+  "Tex-Prog Bias" = "#a94d9a",
+  "Tex-Int Bias" = "#de311e",
+  "Tex-KLR Bias" = "#E27E73",
+  "Divergent" = "#e6af7c",
+  "Other Tcm" = "#e6af7c"
+)
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+
+plot.theme.box <- theme_cowplot() + theme(
+  plot.title = element_text(hjust = 0.5, face = "plain"),
+  axis.line = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 1),
+  plot.subtitle = element_text(hjust = 0.5, face = "plain")
+  )
+```
+
+
+# set paths 
+```{r}
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR215 - hemisplenectomy clone tracing"
+outs <- file.path(path, "analysis/outs")
+data <- file.path(path, "data")
+```
+
+# read in data 
+```{r}
+# read in filtered reads
+counts.filtered <- read_csv(file = file.path(data, "read_count_filtered_sgRNA_UMI.csv"))
+
+# modify metadata
+counts.filtered <- read_csv(file = file.path(data, "read_count_filtered_sgRNA_UMI.csv")) %>% 
+  separate(file, into = c("Sample"), sep = "_") %>% 
+  rename(clone_id = `UMI`) %>% 
+  group_by(Sample, clone_id) %>% 
+  summarise(read.count = sum(read.count), .groups = "drop") %>%    # collapse duplicates here
+  separate(Sample, into = c("Day", "Sort"), sep = "-", remove = FALSE)
+
+counts.filtered
+
+# append cell counts
+cell.numbers <- read_xlsx(file.path(data, "Cell_Numbers.xlsx"))
+cell.numbers
+
+counts.filtered <- merge(counts.filtered, cell.numbers)
+
+```
+
+# convert reads to frequencies + cell counts
+```{r}
+# convert read counts to cell counts 
+freq.df <- counts.filtered %>% 
+  group_by(Sample) %>% mutate(read.freq = read.count / sum(read.count)) %>% ungroup %>% # % of reads in sample
+  mutate(sample_count = read.freq*Total_Cells) %>% # n of cells in clone / sort
+  group_by(Day, clone_id) %>% mutate(clone_count = sum(sample_count)) # n of cells at timepoint
+
+```
+
+# quick sanity checks - clone size over time
+```{r}
+head(freq.df)
+
+# upset plot by day =============
+clone.list <- split(freq.df$clone_id, freq.df$Day)
+clone.list <- lapply(clone.list, unique)
+
+comb.mat <- make_comb_mat(clone.list)
+
+upset <- UpSet(comb.mat,
+      comb_order = order(comb_size(comb.mat), decreasing = TRUE),
+      top_annotation = upset_top_annotation(comb.mat, add_numbers = TRUE),
+      right_annotation = upset_right_annotation(comb.mat, add_numbers = TRUE),
+      height= unit(1, "cm"), width= unit(3, "cm"))
+
+upset
+
+# clone size over time =============
+long.clone.sizes <- freq.df %>% select(Day, sample_count, clone_id) %>% 
+  group_by(Day, clone_id) %>% summarise(clone_size = sum(sample_count)) %>% 
+  ungroup() %>%
+  pivot_wider(names_from = Day, values_from = clone_size, values_fill = 0) 
+
+long.clone.sizes %>% ggplot(aes(x = d28+0.5, y = d100+0.5)) +
+  geom_smooth(method = "lm", color = 'red', fill = 'red', linetype = "dashed") +
+  geom_point(size = 1, alpha = 0.5) + 
+  scale_x_log10() + scale_y_log10() + 
+  stat_cor() +
+  plot.theme.box +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2.4, "in")) + 
+  labs(x= "Clone Size (28 dpi)", y = "Clone Size (100 dpi)")
+```
+
+# create a list of clones shared across both timepoints
+```{r}
+exp.clones.d28 <- filter(freq.df, Day == "d28", clone_count>3) 
+exp.clones.d100 <- filter(freq.df, Day == "d100", clone_count>3) 
+
+exp.clones.traced <- intersect(exp.clones.d28$clone_id, exp.clones.d100$clone_id) %>% unique()
+```
+
+# behaviors of traced clones at each timepoint 
+```{r}
+# === d28 ===================
+d28.freqs <- freq.df %>% 
+  filter(Day == "d28", clone_id %in% exp.clones.traced) %>% ungroup() %>% 
+  select(Sort, clone_id, sample_count, clone_count) %>% 
+  mutate(subset_freq = sample_count/clone_count) %>% select(-sample_count) %>% # % of clone in each subset
+  pivot_wider(values_from = subset_freq, names_from = Sort, values_fill = 0)
+  
+hm.mat <- d28.freqs %>% select(TexInt, TexKLR, TexProg, TexTerm) %>% as.matrix()
+
+# cluster
+set.seed(67)
+kmeans <- kmeans(hm.mat, centers=5, nstart = 25)
+
+d28.freqs$cluster <- paste0("C", kmeans$cluster)
+
+d28.freqs$cluster[d28.freqs$cluster == "C3"] <- "Tex-Term Bias"
+d28.freqs$cluster[d28.freqs$cluster == "C4"] <- "Tex-Prog Bias"
+d28.freqs$cluster[d28.freqs$cluster == "C5"] <- "Tex-KLR Bias"
+d28.freqs$cluster[d28.freqs$cluster == "C1"] <- "Tex-Int Bias"
+d28.freqs$cluster[d28.freqs$cluster == "C2"] <- "Divergent"
+
+# heatmap 
+hm.28 <- Heatmap(hm.mat, 
+        name = "Clone Frac",
+        row_title_rot = 0, 
+        col = brewer.pal(9, "Purples"),
+        row_split = d28.freqs$cluster, 
+        border = T, show_row_dend = F, show_column_dend = F,
+        width = unit(4, "cm"), height = unit(6, "cm"), column_dend_height = unit(0.2, "cm"),
+        )
+
+hm.28
+
+# === d100 ===================
+d100.freqs <- freq.df %>% 
+  filter(Day == "d100", clone_id %in% exp.clones.traced) %>% ungroup() %>% 
+  select(Sort, clone_id, sample_count, clone_count) %>% 
+  mutate(subset_freq = sample_count/clone_count) %>% select(-sample_count) %>% # % of clone in each subset
+  pivot_wider(values_from = subset_freq, names_from = Sort, values_fill = 0)
+  
+hm.mat <- d100.freqs %>% select(Tcm, Tem1, Tem2, TexTerm, TexProg) %>% as.matrix()
+
+# cluster
+set.seed(67)
+kmeans <- kmeans(hm.mat, centers=6, nstart = 25)
+
+d100.freqs$cluster <- paste0("C", kmeans$cluster)
+
+d100.freqs$cluster[d100.freqs$cluster == "C4"] <- "Divergent"
+d100.freqs$cluster[d100.freqs$cluster == "C6"] <- "Tex-Term Bias"
+d100.freqs$cluster[d100.freqs$cluster == "C2"] <- "Tem 2 Bias"
+d100.freqs$cluster[d100.freqs$cluster == "C1"] <- "Tcm Bias"
+d100.freqs$cluster[d100.freqs$cluster == "C5"] <- "Tex-Prog Bias"
+d100.freqs$cluster[d100.freqs$cluster == "C3"] <- "Tem 1 Bias"
+
+# heatmap 
+hm.100 <- Heatmap(hm.mat, 
+        name = "Clone Frac",
+        row_title_rot = 0, 
+        col = brewer.pal(9, "Purples"),
+        row_split = d100.freqs$cluster, 
+        border = T, show_row_dend = F, show_column_dend = F,
+        width = unit(5, "cm"), height = unit(6, "cm"), column_dend_height = unit(0.2, "cm"),
+        )
+
+hm.100
+
+```
+# merge day 100 clustering and d28 clustering
+```{r}
+# merge day 28 and d100 freqs
+temp.1 <- d28.freqs
+colnames(temp.1) <- c(colnames(temp.1)[1], paste0("d028_", colnames(temp.1)[-1]))
+
+temp.2 <- d100.freqs
+colnames(temp.2) <- c(colnames(temp.2)[1], paste0("d100_", colnames(temp.2)[-1]))
+
+merged.df <- merge(temp.1, temp.2)
+
+```
+
+# longitudinal heatmap
+```{r}
+annot.28 <- rowAnnotation(`Behavior 28 dpi` = merged.df$d028_cluster, show_legend = T, col = list(`Behavior 28 dpi` = clone.pal))
+annot.100 <- rowAnnotation(`Behavior 100+ dpi` = merged.df$d100_cluster, show_legend = T, col = list(`Behavior 100+ dpi`  = clone.pal))
+
+
+merged.hm <- merged.df %>% select(d028_TexInt, d028_TexKLR, d028_TexProg, d028_TexTerm, d100_Tcm, d100_Tem1, d100_Tem2, d100_TexProg, d100_TexTerm) %>% 
+  Heatmap(name = "Clone Frac",
+        row_title_rot = 0, 
+        col = brewer.pal(9, "Purples"),
+        column_split = sub("_.*", "", colnames(.)),
+        border = T, show_row_dend = F, show_column_dend = F,
+        width = unit(7, "cm"), height = unit(5, "cm"), column_dend_height = unit(0.2, "cm"),
+        left_annotation = annot.28, right_annotation = annot.100
+        ) 
+
+merged.hm
+
+merged.hm.2  <- merged.df %>% select(d028_TexInt, d028_TexKLR, d028_TexProg, d028_TexTerm, d100_Tcm, d100_Tem1, d100_Tem2, d100_TexProg, d100_TexTerm) %>% 
+  Heatmap(name = "Clone Frac",
+        row_title_rot = 0, 
+        col = brewer.pal(9, "Purples"),
+        row_split = merged.df$d028_cluster,
+        column_split = sub("_.*", "", colnames(.)),
+        border = T, show_row_dend = F, show_column_dend = F,
+        width = unit(7, "cm"), height = unit(5, "cm"), column_dend_height = unit(0.2, "cm"),
+        left_annotation = annot.28, right_annotation = annot.100
+        ) 
+
+merged.hm.2
+
+
+```
+
+# probability of fate transitions
+```{r}
+# ---- 1. data prep -----------------------------------------------------------
+cont.tbl <- table(merged.df$d028_cluster, merged.df$d100_cluster)
+merged.df$d028_cluster <- factor(merged.df$d028_cluster, levels = rownames(cont.tbl))
+merged.df$d100_cluster <- factor(merged.df$d100_cluster, levels = colnames(cont.tbl))
+
+mat_n    <- matrix(cont.tbl, nrow = nrow(cont.tbl), dimnames = dimnames(cont.tbl))
+mat_frac <- mat_n / rowSums(mat_n)
+
+# ---- 2. omnibus Fisher's exact test --------------------------------------------
+set.seed(123)
+omni <- fisher.test(cont.tbl, simulate.p.value = TRUE, B = 1e5)
+omni
+
+# ---- 3. per-transition enrichment (one-vs-rest Fisher, BH) ------------------------
+N <- sum(cont.tbl)
+
+res <- expand.grid(d28 = rownames(cont.tbl), d100 = colnames(cont.tbl),
+                   stringsAsFactors = FALSE)
+
+fisher_out <- lapply(seq_len(nrow(res)), function(k) {
+  a <- cont.tbl[res$d28[k], res$d100[k]]
+  b <- sum(cont.tbl[res$d28[k], ]) - a
+  c <- sum(cont.tbl[, res$d100[k]]) - a
+  d <- N - a - b - c
+  f <- fisher.test(matrix(c(a, b, c, d), 2), alternative = "greater")
+  data.frame(OR = unname(f$estimate), p.value = f$p.value)
+})
+
+res <- bind_cols(res, bind_rows(fisher_out)) %>%
+  mutate(padj = p.adjust(p.value, method = "bonferroni"),
+         enriched_sig = padj < 0.05,
+         stars = case_when(!enriched_sig ~ "",
+                           padj < 0.001  ~ "***",
+                           padj < 0.01   ~ "**",
+                           TRUE          ~ "*"))
+
+res %>% filter(enriched_sig) %>% arrange(padj)
+
+# star matrix for the heatmap
+star_mat <- matrix("", nrow(cont.tbl), ncol(cont.tbl), dimnames = dimnames(cont.tbl))
+for (k in seq_len(nrow(res))) star_mat[res$d28[k], res$d100[k]] <- res$stars[k]
+
+res %>%
+  ggplot(aes(x = OR, y = d28, color = d28)) + 
+  geom_point(size = 3, show.legend = F) + 
+  geom_text(aes(x = OR+0.5, label = stars), show.legend = F) +
+  plot.theme.box +
+  geom_vline(xintercept = 1) + facet_wrap(~d100) 
+
+# ---- 4. bar plot with enrichment stars ---------------------------------------------
+star.df <- res %>%
+  transmute(d028_cluster = factor(d28,  levels = levels(merged.df$d028_cluster)),
+            d100_cluster = factor(d100, levels = levels(merged.df$d100_cluster)),
+            stars)
+
+plot.df <- merged.df %>%
+  count(d028_cluster, d100_cluster) %>%
+  group_by(d028_cluster) %>% mutate(total_n = sum(n)) %>% ungroup() %>%
+  left_join(star.df, by = c("d028_cluster", "d100_cluster")) %>%
+  mutate(stars = ifelse(is.na(stars), "", stars))
+
+ggplot(plot.df, aes(x = fct_reorder(d028_cluster, total_n), y = n, fill = d100_cluster)) +
+  geom_col() +
+  geom_text(aes(label = stars), position = position_stack(vjust = 0.5),
+            vjust = 0.8, size = 6, fontface = "bold", color = "white") +
+  scale_fill_manual(values = clone.pal) +
+  plot.theme +
+  rotate_x_text(45) +
+  labs(x = "Clone Behavior 28 dpi", y = "# of Clones", fill = "Clone Behavior 100 dpi") +
+  force_panelsizes(rows = unit(2.4, "in"), cols = unit(2, "in")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05)))
+
+# ---- 5. heatmap with stars on enriched transitions ----------------------------------
+
+row_anno <- rowAnnotation(` ` = rownames(mat_n), col = list(` ` = clone.pal), show_legend = F)
+col_anno <- columnAnnotation(` ` = colnames(mat_n), col = list(` ` = clone.pal), show_legend = F)
+
+hm.transition <- Heatmap(
+  mat_frac,
+  name = "Fraction of 28 dpi behavior",
+  col = brewer.pal(n = 9, name =  "Blues"),
+  cluster_rows = F, cluster_columns = F, show_row_dend = F, show_column_dend = F,
+  row_title = "28 dpi Clone Behavior", column_title = "100+ dpi Clone Behavior",
+  row_names_side = "left", column_title_side = "bottom",
+  bottom_annotation = col_anno,
+  left_annotation = row_anno,
+  height = unit(5/3, "in"), width = unit(6/3, "in"),
+  cell_fun = function(j, i, x, y, w, h, fill) {
+    if (star_mat[i, j] != "")
+      grid.text(star_mat[i, j], x, y - unit(1, "mm"),
+                gp = gpar(fontsize = 12, fontface = "bold",
+                          col = ifelse(mat_frac[i, j] > median(mat_frac), "white", "white")))
+  }, 
+  border = T
+)
+
+hm.transition
+
+
+```
+
+
+
+# Tcm containing clones only
+```{r}
+merged.df 
+
+# Tcm containing clones at d100
+tcm.df <- merged.df %>% filter(d100_Tcm > 0, d028_TexProg > 0
+                               ) %>% mutate(d100_cluster_rename = ifelse(d100_cluster == 'Tcm Bias', "cTcm Bias", "Other Tcm"))
+
+
+# plot heatmap
+hm.tcm <- tcm.df %>% select(d028_TexInt, d028_TexKLR, d028_TexProg, d028_TexTerm, d100_Tcm, d100_Tem1, d100_Tem2, d100_TexProg, d100_TexTerm) %>% 
+  Heatmap(name = "Clone Frac",
+        row_title_rot = 0, 
+        col = brewer.pal(9, "Purples"),
+        cluster_row_slices = F, 
+        row_split = tcm.df$d100_cluster_rename,
+        column_split = sub("_.*", "", colnames(.)),
+        border = T, show_row_dend = F, show_column_dend = F,
+        width = unit(7, "cm"), height = unit(5, "cm"), column_dend_height = unit(0.2, "cm"),
+        left_annotation = rowAnnotation(` ` = tcm.df$d100_cluster_rename, col = list(` ` = clone.pal), show_legend = F)
+        ) 
+pdf(file = file.path(outs, "08_Tcm_heatmap.pdf"))
+hm.tcm
+dev.off()
+
+# quantification -- intraclonal freq
+p.freq <- tcm.df %>% ungroup %>% ggplot(aes(x = d100_cluster_rename, y = 100*d028_TexProg)) + 
+  geom_quasirandom(aes(color = d100_cluster_rename), width = 0.3, size = 0.8, show.legend = FALSE) +
+  stat_summary(fun.data = mean_se, geom = "errorbar",
+               width = 0.25, linewidth = 0.4, color = "black") +
+  stat_summary(fun = mean, fun.min = mean, fun.max = mean, geom = "crossbar",
+               width = 0.5, linewidth = 0.4, color = "black") +
+  stat_compare_means(comparisons = list(c("Other Tcm", "cTcm Bias")), tip.length = 0)  +
+  plot.theme + 
+  rotate_x_text(45) +
+  scale_color_manual(values = clone.pal) +
+  labs(x = "100+ dpi Clone Behavior", y = "% of Clone Tex-Prog (28 dpi)") +
+  force_panelsizes(rows = unit(2.2, "in"), cols = unit(1, "in")) 
+
+p.freq
+
+
+# quantification -- fisher's exact test of clone proportions
+cm.behavior.counts <- tcm.df %>%
+  mutate(d028_cluster_rename = ifelse(d028_cluster == "Tex-Prog Bias", "Tex-Prog Bias", "Other")) %>%
+  count(d100_cluster_rename, d028_cluster_rename) %>%
+  pivot_wider(names_from = d028_cluster_rename, values_from = n) %>%
+  column_to_rownames('d100_cluster_rename')
+
+
+fisher.res <- fisher.test(cm.behavior.counts)
+fisher.res$p.value
+
+
+p.behav <- cm.behavior.counts %>% 
+  mutate(freq = 100*`Tex-Prog Bias`/(`Tex-Prog Bias`+`Other`)) %>%
+  rownames_to_column("d100") %>% 
+  ggplot(aes(x = d100, y = freq, fill = d100)) + 
+  geom_col(show.legend = F) +
+  scale_fill_manual(values = clone.pal) +
+  plot.theme+
+  labs(x = element_blank(), y = "% of Clones Tex-Prog Biased at 28 dpi") +
+  rotate_x_text(45) + 
+  scale_y_continuous(expand = expansion(mult = c(0,0.1))) + 
+  force_panelsizes(rows = unit(2.2, "in"), cols = unit(1, "in")) +
+  theme(strip.background = element_rect(fill = "white"))
+
+p.behav
+
+library(patchwork)
+wrap_plots(p.freq, p.behav)
+
+ggsave(filename = "08_Tcm_Freqs.pdf", path = outs)
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+

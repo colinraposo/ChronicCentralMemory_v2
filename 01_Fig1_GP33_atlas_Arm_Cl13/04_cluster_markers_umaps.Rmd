@@ -1,0 +1,244 @@
+# packages
+```{r}
+suppressPackageStartupMessages({
+    library(tidyverse) 
+    library(Seurat)
+    library(RColorBrewer)
+    library(viridis)
+    library(cowplot)
+    library(data.table)
+    library(ggpubr)
+    library(ComplexHeatmap)
+    library(ggrepel)
+    library(circlize)
+    library(ggh4x)
+    library(readxl)
+
+  })
+```
+# plot aesthetics
+```{r}
+# palette
+clusterpal <- c(
+  "Tcm" = "#65c7ca",
+  "Tem_1" = "#f8a523",
+  "Tem_2" = "#f6d13a",
+  "Tex-Term" = "#b31e0e",
+  "Tex-Int" = "#de311e",
+  "Tex-KLR" = "#E27E73",
+  "Tex-ISG" = "#a0a1d1",
+  "Tex-Prog" = "#a94d9a",
+  "Prolif" = "#e6af7c"
+  )
+
+grouppal <- c(
+  "Cl13 d21-26_Tex-Term" = "#b31e0e", 
+  "Cl13 d21-26_Tex-Int" = "#de311e", 
+  "Cl13 d21-26_Tex-KLR" = "#E27E73",
+  "Cl13 d21-26_Tex-Prog" = "#a0a1d1", 
+  "Cl13 d100+_Tem_1" = "#f8a523",
+  "Cl13 d100+_Tem_2" = "#f6d13a",
+  "Cl13 d100+_Tex-Prog" = "#a94d9a",
+  "Cl13 d100+_Tcm" = "#65c7ca", 
+  "Cl13 d100+_Tex-Term" = "#6e1f12",
+  "Arm_Tem_1" = "#e6af7c",
+  "Arm_Tem_2" = "#c98f5e",
+  "Arm_Tcm" = "#03509a"
+  )
+
+
+
+
+
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+
+plot.theme.box <- theme_cowplot() + theme(
+  plot.title = element_text(hjust = 0.5, face = "plain"),
+  axis.line = element_blank(),
+  panel.border = element_rect(colour = "black", fill = NA, linewidth = 1),
+  plot.subtitle = element_text(hjust = 0.5, face = "plain")
+  )
+```
+
+
+# import 
+```{r}
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Manuscripts/Chronic Memory Cell/Analysis - revision/fig 1 - scRNA:TCR analysis"
+outs <- paste0(path, "/01_scAnalysis/outs")
+
+so <- readRDS(file.path(path, "99_SeuratObjects/CR119_RPCA_ClusteredSeruatObj_CR119andCR82_Gp33pos_clustersID.rds"))           
+
+DimPlot(so)
+
+```
+
+# helper functions
+```{r}
+#remove TCR genes from VF lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE,
+                         mito=TRUE, histone=TRUE, ribosome=TRUE) {
+  print(paste("Before filtering:", length(features), "features"))
+
+  if (species == "human") {
+    if (tcr)        features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+    if (ig)         features <- features[!grepl("^IG[HLK][VDJC]", features)]
+    if (cell_cycle) features <- features[!(features %in% unlist(cc.genes))]
+    if (mito)       features <- features[!grepl("^MT-", features)]
+  }
+  if (species == "mouse") {
+    if (tcr)        features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+    if (tcr)        features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+    if (ig)         features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+    if (cell_cycle) features <- features[!(features %in% stringr::str_to_title(unlist(cc.genes)))]
+    if (mito)       features <- features[!grepl("^Mt-", features)]
+    if (histone)    features <- features[!grepl("^Hist", features)]
+    if (ribosome)   features <- features[!grepl("^Rps", features)]
+    if (ribosome)   features <- features[!grepl("^Rpl", features)]
+  }
+  print(paste("After filtering:", length(features), "features"))
+  return(features)
+}
+
+DefaultAssay(so) <- "integrated"
+vf.clean <- VariableFeatures(so) %>% remove_genes(species = "mouse", tcr = T, ig = T, cell_cycle = T, mito = T, histone = T, ribosome = T)
+DefaultAssay(so) <- "RNA"
+```
+
+# find DEGs
+```{r}
+DefaultAssay(so) <- "RNA"
+all.markers <- FindAllMarkers(so, features = vf.clean, only.pos = T, logfc.threshold = 0.25, assay = "RNA", test.use = "wilcox", verbose = T)
+
+write.csv(all.markers, file = paste0(outs, "/01_DEG per cluster.csv"))
+```
+
+
+# plot DEG
+```{r}
+# all deg per cluster ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+hm.df <- DotPlot(so, features = unique(all.markers$gene))$data %>% 
+  select(c(avg.exp, features.plot, id)) %>% 
+  pivot_wider(names_from = id, values_from = avg.exp) %>% 
+  as.data.frame() %>%  `rownames<-`(.[,1]) %>% select(-features.plot) %>%
+  t() %>% scale()
+
+## annotations
+
+mark.df <- data.frame('gene' = colnames(hm.df), 'n' = 1:length(colnames(hm.df))) 
+genes <- c("Tox", "Pdcd1", "Tim3", "Havcr2", "Lag3", "Cd101", "Sell", "Il7r", "Ccr7", "Tcf7", "Myb", "Slamf6", 
+           "Cx3cr1", "Zeb2", "Klrg1", "Xcl1", "Gzmb","Isg15", "Id3", "Mki67", "Cxcr6", "Ifng", "Pclaf", "Cdkn3", "Cd7", "Cd160", "Ifit3", "Ifi1","Ifi27l2a", "Cxcr3", "Lgals3", "S1pr5")
+
+gene.annot <- columnAnnotation(anno = anno_mark(at = mark.df$n[mark.df$gene %in% genes], 
+                                             labels = mark.df$gene[mark.df$gene %in% genes], 
+                                             which = "row", padding = 0.8))
+
+ha.clust <- rowAnnotation(`Cluster` = rownames(hm.df), 
+                        col = list(`Cluster` = clusterpal),
+                        show_legend = F)
+
+# plot HM
+hm.alldeg <- hm.df %>% 
+  Heatmap(name = "Z-score", 
+          left_annotation = ha.clust, top_annotation = gene.annot,
+          col = rev(brewer.pal(9, "RdBu")),
+          width = unit(6, "in"), height = unit(2.2, "in"), 
+          show_column_dend = F, show_column_names = F, row_dend_width = unit(0.2, "cm"),
+          cluster_rows = T, cluster_columns = T, 
+          border = T, column_names_rot = 45
+        )
+
+hm.alldeg
+
+
+# manual dot plot of select DEGs
+genes <- c("Tcf7", "Sell",  "Il7r", "Ccr7", "Cxcr3", "Cd44", "Slamf6", "Myb", "Xcl1", "Cx3cr1", "Zeb2", "Klrg1", "Gzmb", "Tox", "Pdcd1", "Cd101", "Havcr2", "Lag3", "Pclaf", "Mki67", "Isg15", "Ifit3")
+
+dp_data <- DotPlot(so, features = genes, cluster.idents = T)$data
+
+ggplot(dp_data, aes(x = features.plot, y = id, size = pct.exp, fill = avg.exp.scaled)) +
+  geom_point(shape = 21, color = "black", stroke = 0.3) +
+  scale_fill_gradientn(
+    colors = rev(RColorBrewer::brewer.pal(11, "RdBu")),
+    values = scales::rescale(c(min(dp_data$avg.exp.scaled), 0, max(dp_data$avg.exp.scaled))),
+    limits = range(dp_data$avg.exp.scaled)) +
+  plot.theme.box + 
+  rotate_x_text(90) + 
+  labs(x = element_blank(), y = element_blank())
+
+
+ggplot(dp_data, aes(x = features.plot, y = id, size = pct.exp, color = avg.exp.scaled)) +
+  geom_point( stroke = 0.3) +
+  scale_color_gradientn(
+    colors = rev(RColorBrewer::brewer.pal(11, "RdBu")),
+    values = scales::rescale(c(min(dp_data$avg.exp.scaled), 0, max(dp_data$avg.exp.scaled))),
+    limits = range(dp_data$avg.exp.scaled)) +
+  plot.theme.box + 
+  rotate_x_text(90) + 
+  labs(x = element_blank(), y = element_blank())
+
+```
+
+# umaps per group
+```{r}
+# dim reduction plots
+umap.df <- data.frame(so@meta.data,  so@reductions$umap@cell.embeddings)
+
+# vector of groups
+var.list <- c("Cl13 d21-26", "Cl13 d100+", "Arm" ) 
+
+plots <- lapply(var.list, function(x) {
+  subset <- umap.df %>% subset(Group == x)
+  umap <- ggplot(umap.df, aes(x = UMAP_1, y = UMAP_2)) +
+    geom_point(color = "grey80", size = 0.3) +
+    geom_point(data = subset, size = 0.3, aes(color = cell_cluster)) + 
+    ggtitle(x) + 
+    scale_color_manual(values = clusterpal)  + plot.theme.umap + NoLegend()
+
+   umap %>% return()
+   
+})
+
+do.call(plot_grid, c(plots, ncol = 3))
+
+ggsave("2A - umap per group.pdf", path = outs, width = 9, height = 3.5)
+ggsave("2A - umap per group.png", path = outs, width = 9, height = 3.2, dpi = 800)
+
+
+# dim reduction plots - with bars
+umap.df <- data.frame(so@meta.data,  so@reductions$umap@cell.embeddings)
+
+# vector of groups
+var.list <- c("Cl13 d21-26", "Cl13 d100+", "Arm" ) 
+
+plots <- lapply(var.list, function(x) {
+  subset <- umap.df %>% subset(Group == x)
+  umap <- ggplot(umap.df, aes(x = UMAP_1, y = UMAP_2)) +
+    geom_point(color = "grey90", size = 0.3) +
+    geom_point(data = subset, size = 0.3, aes(color = cell_cluster)) + 
+    ggtitle(x) + 
+    scale_color_manual(values = clusterpal)  + plot.theme.umap + NoLegend()
+  
+  bar <- subset %>% dplyr::count(cell_cluster, Group) %>% mutate(n = n/sum(n)) %>%
+    ggplot(aes(y = n, fill = cell_cluster, x = Group)) + geom_col(show.legend = F) + 
+    plot.theme + 
+    labs(x = element_blank(), y = "Fraction of Cells") + 
+    theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+    scale_y_continuous(expand = expansion(mult = c(0.02, 0.02)), breaks=c(0, 0.5, 1)) + 
+    scale_fill_manual(values = clusterpal) + coord_flip()
+  
+   plot_grid(umap, bar, rel_heights = c(1, 0.3), ncol = 1) %>% return()
+   
+})
+
+do.call(plot_grid, c(plots, ncol = 3))
+
+```
+

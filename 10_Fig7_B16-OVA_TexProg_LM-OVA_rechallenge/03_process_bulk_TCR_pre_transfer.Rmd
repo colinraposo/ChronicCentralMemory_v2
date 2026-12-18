@@ -1,0 +1,115 @@
+```{r}
+library(tidyverse)
+library(ComplexHeatmap)
+path <- "/Users/craposo/Library/CloudStorage/Box-Box/Colin Raposo's Files/Satpathy Lab Rotation/Experiments/CR235 - B16.OVA clone tracing #5"
+
+```
+
+# import bTCR data and process
+```{r}
+### IMPORT data ===================================================================================================================
+
+# Specify the directory path and get all files in the directory
+bTCR_datapath <- paste0(path, "/bTCR_data")
+
+samples <- list.dirs(path = bTCR_datapath, full.names = FALSE, recursive = FALSE)
+samples
+# read in all csvs and append sample ID
+bTCR_raw_list <- lapply(samples, function(x){
+  
+  sample.id <- substr(x, 1, 6) # numeric sample id is in the beginning of the folder name
+  path <- paste0(bTCR_datapath, "/", x, "/" , sample.id , "_pep.csv")
+  
+  data <- read.csv(path)
+  data$Sample.id <- sample.id
+  
+  return(data)
+  })
+
+  # append all TCR raw data together
+bTCR_rawdata <-  do.call(rbind, bTCR_raw_list)
+
+# read in sample IDs and append to bTCR_rawdata
+sample.id <- read.csv(paste0(path, "/bTCR_data/Samples.csv")) %>% select(Sample, Sample.id)
+
+bTCR_rawdata <- merge(bTCR_rawdata, sample.id, by = "Sample.id") %>% 
+  mutate(CDR3.nuc.= toupper(CDR3.nuc.)) # make CDR3 all upper case to make downstream steps easier
+
+# check # of TCRs per sample
+bTCR_rawdata$Sample %>% table
+
+#remove the internal pos.controls
+bTCR_rawdata <- filter(bTCR_rawdata, !grepl("PosCtrl", Sample)) 
+bTCR_rawdata$Sample %>% table
+
+# check overlaps
+m <- split(bTCR_rawdata$CDR3.nuc., paste(bTCR_rawdata$Sort, bTCR_rawdata$Sample)) %>% 
+  make_comb_mat() 
+m %>% UpSet(top_annotation = upset_top_annotation(m, add_numbers = T), height = unit(4, "cm"),width = unit(12, "cm"))
+
+bTCR_rawdata %>% ggplot(aes(x = copy)) + geom_histogram() + facet_wrap(~Sample, scales = "free") + scale_x_log10() + geom_vline(xintercept = 2.5, color = "red")
+
+#### filter bTCR data and add total cell #s (based on sort)  ===================================================================================================================
+
+bTCR_filtered <- filter(bTCR_rawdata, copy > 2) 
+bTCR_filtered %>% ggplot(aes(x = copy)) + geom_histogram() + facet_wrap(~Sample, scales = "free") + scale_x_log10() 
+
+m <- split(bTCR_filtered$CDR3.nuc., paste(bTCR_filtered$Sort, bTCR_filtered$Sample)) %>% 
+  make_comb_mat() 
+m %>% UpSet(top_annotation = upset_top_annotation(m, add_numbers = T), height = unit(4, "cm"),width = unit(12, "cm"))
+
+# add total cell #s (off of the sorter) and convert counts to cell #s
+bTCR_filtered <- bTCR_filtered %>% group_by(Sample) %>% mutate(freq = copy / sum (copy))
+bTCR_filtered$Sample %>% table
+
+population.counts <- data.frame(
+  Sample = c("PD1neg_C235", "Prog_C235",  "TD_C235"),
+  Group = c("TexProg", "TexProg","TexProg"),
+  PopCount = c(1.18E+05, 6.94E+04, 7.90E+05)
+  )
+
+bTCR_filtered <- bTCR_filtered %>%
+  left_join(population.counts, by = "Sample") %>% # sample names have no prefix here (unlike CR187), so no substr()
+  mutate(ClonePopCount = PopCount*freq) %>%
+  group_by(CDR3.nuc., Group) %>%  mutate(CloneCount = sum(ClonePopCount))
+
+population.counts
+bTCR_filtered$Group%>%table
+bTCR_filtered
+
+#### Modify meta data  ===================================================================================================================
+
+# rename each clone
+bTCR_filtered$Tcrb_Group <- paste(bTCR_filtered$Group, bTCR_filtered$CDR3.nuc., sep = "_")
+
+# add total count of sequenced cells
+bTCR_filtered <- bTCR_filtered %>% group_by(CDR3.nuc., Group) %>% mutate(TotalCopies = sum(copy)) %>% ungroup()
+
+```
+
+# check that clone IDs match up with Seurat
+```{r}
+library(Seurat)
+so <- read_rds(file.path(path, "scRNA_analysis/seuratobjects/02_IntegratedClustered.rds"))
+DimPlot(so)
+
+intersect(so$Tcrb_Group, bTCR_filtered$Tcrb_Group) %>% length
+
+```
+
+# export data
+```{r}
+saveRDS(bTCR_filtered, file.path(bTCR_datapath, "bTCR_data_processed.rds"))
+```
+
+# check behaviors
+```{r}
+clone.df <- bTCR_filtered %>% filter(Tcrb_Group %in% so$Tcrb_Group) %>% select(Tcrb_Group, ClonePopCount, Sample) %>% 
+  group_by(Tcrb_Group) %>% mutate(freq = ClonePopCount/sum(ClonePopCount)) %>% select(-ClonePopCount) %>%
+  pivot_wider(names_from = Sample, values_from = freq, values_fill = 0) %>% 
+  column_to_rownames('Tcrb_Group') 
+
+
+clone.df %>%
+  Heatmap(col = brewer.pal(n = 9, "Purples"), border = T)
+```

@@ -1,0 +1,949 @@
+# libraries
+```{r}
+library(Seurat)
+library(readr)
+library(dplyr)
+library(Matrix) # needed for scanpy import
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(tidyverse)
+library(ggrepel)
+library(ggpubr)
+library(MetBrewer)
+library(cowplot)
+library(ggrastr)
+library(circlize)
+library(ggh4x)
+
+outs <- "~/Resources/utility_TIL_atlas/02_analysis/outs/14_forpaper"
+```
+
+# helper functions
+```{r}
+#  read scanpy exports
+read_scanpy_export <- function(export_dir, project = "scanpy_import", verbose = TRUE) {
+  export_dir <- path.expand(export_dir)
+
+  if (verbose) {
+    cat("Importing Scanpy export into Seurat\n")
+    cat(sprintf("Directory: %s\n\n", export_dir))
+  }
+
+  # ---------------------------------------------------------------------------
+  # 1. Load counts
+  # ---------------------------------------------------------------------------
+  if (verbose) cat("[1] Loading count matrix\n")
+
+  counts <- readMM(file.path(export_dir, "counts.mtx"))
+
+  barcodes <- read.table(
+    file.path(export_dir, "barcodes.tsv"),
+    header = FALSE,
+    stringsAsFactors = FALSE
+  )$V1
+
+  features <- read.table(
+    file.path(export_dir, "features.tsv"),
+    header = FALSE,
+    stringsAsFactors = FALSE
+  )$V1
+
+  rownames(counts) <- features
+  colnames(counts) <- barcodes
+
+  # ---------------------------------------------------------------------------
+  # 2. Load metadata
+  # ---------------------------------------------------------------------------
+  if (verbose) cat("[2] Loading metadata\n")
+
+  metadata <- read.csv(
+    file.path(export_dir, "metadata.csv"),
+    row.names = 1
+  )
+
+  metadata <- metadata[colnames(counts), , drop = FALSE]
+
+  # ---------------------------------------------------------------------------
+  # 3. Create Seurat object
+  # ---------------------------------------------------------------------------
+  if (verbose) cat("[3] Creating Seurat object\n")
+
+  seu <- CreateSeuratObject(
+    counts = counts,
+    meta.data = metadata,
+    project = project
+  )
+
+  # ---------------------------------------------------------------------------
+  # 4. Auto-discover and import dimensional reductions
+  # ---------------------------------------------------------------------------
+  if (verbose) cat("[4] Importing dimensional reductions\n")
+
+  reduction_patterns <- c(
+    pca     = "pca",
+    harmony = "harmon",
+    umap    = "umap",
+    tsne    = "tsne"
+  )
+
+  files <- list.files(
+    export_dir,
+    pattern = "^obsm_.*\\.csv$",
+    full.names = TRUE
+  )
+
+  suffix_letters <- function(n) letters[seq_len(n)]
+
+  for (red_name in names(reduction_patterns)) {
+    pat <- reduction_patterns[[red_name]]
+
+    matched <- files[grepl(pat, basename(files), ignore.case = TRUE)]
+    if (length(matched) == 0) next
+
+    matched <- sort(matched)
+
+    suffixes <- if (length(matched) > 1) {
+      paste0("_", suffix_letters(length(matched)))
+    } else {
+      ""
+    }
+
+    for (i in seq_along(matched)) {
+      file <- matched[i]
+      reduction_slot <- paste0(red_name, suffixes[i])
+
+      mat <- as.matrix(
+        read.csv(file, row.names = 1)
+      )
+
+      mat <- mat[colnames(seu), , drop = FALSE]
+
+      seu[[reduction_slot]] <- CreateDimReducObject(
+        embeddings = mat,
+        key = paste0(toupper(red_name), "_"),
+        assay = DefaultAssay(seu)
+      )
+
+      if (verbose) {
+        cat(sprintf(
+          "  Loaded %s from %s (%d dims)\n",
+          reduction_slot,
+          basename(file),
+          ncol(mat)
+        ))
+      }
+    }
+  }
+
+  return(seu)
+}
+
+# parse uTILity orig.ident
+parse_orig_ident <- function(df) {
+
+  if (!"orig.ident" %in% colnames(df)) {
+    stop("Column 'orig.ident' not found in dataframe")
+  }
+
+  parsed <- strsplit(as.character(df$orig.ident), "\\.")
+
+  get_part <- function(x, i) {
+    sapply(x, function(y) if (length(y) >= i) y[[i]] else NA)
+  }
+
+  df$cancer_code <- get_part(parsed, 1)
+  df$tissue_code <- get_part(parsed, 2)
+  df$patient_id  <- get_part(parsed, 3)
+  df$sample_rep  <- get_part(parsed, 4)
+
+  df$patient_unique <- paste0(
+    df$cancer_code, "_",
+    ifelse(is.na(df$patient_id), "", df$patient_id)
+  )
+
+  cancer_map <- c(
+    L  = "Lung",
+    O  = "Ovarian",
+    M  = "Melanoma",
+    R  = "Renal",
+    H  = "Head_Neck",
+    E  = "Endometrial",
+    C  = "Colorectal",
+    B  = "Breast",
+    ES = "Esophageal",
+    SC = "Squamous_Cell",
+    BC = "Bladder",
+    BI = "Biliary",
+    MC = "Mucosal"
+  )
+
+  tissue_map <- c(
+    `T` = "Tumor",
+    B = "PBMC",
+    L = "tdLN",
+    N = "Normal_Adjacent",
+    M = "Metastatic"
+  )
+
+  df$cancer_type <- cancer_map[df$cancer_code]
+  df$tissue_type <- tissue_map[df$tissue_code]
+
+  return(df)
+}
+
+# remove features from variable feature lists
+remove_genes <- function(features, species, tcr=TRUE, ig=TRUE, cell_cycle=TRUE, mito=TRUE, histone=TRUE, ribosome=TRUE) {
+
+    message("Before filtering: ", length(features), " features")
+
+    if (species == "human") {
+
+        if (tcr) {
+            # TRAV, TRBV, TRGV, TRDV, TRAJ, etc.
+            features <- features[!grepl("^TR[ABGD][VDJC]", features)]
+        }
+
+        if (ig) {
+            # IGHV, IGKV, IGLV, IGHJ, etc.
+            features <- features[!grepl("^IG[HLK][VDJC]", features)]
+        }
+
+        if (cell_cycle) {
+            features <- features[!(features %in% unlist(cc.genes))]
+        }
+
+        if (mito) {
+            features <- features[!grepl("^MT-", features)]
+        }
+
+        if (histone) {
+            # Canonical + variant histones
+            features <- features[!grepl("^HIST[12]|^H[1234][A-Z]", features)]
+        }
+
+        if (ribosome) {
+            # Ribosomal protein genes
+            features <- features[!grepl("^RPS|^RPL", features)]
+        }
+    }
+
+    if (species == "mouse") {
+
+        if (tcr) {
+            features <- features[!grepl("^Tr[abgd][vdjc]", features)]
+            features <- features[!grepl("^Tcr[abgd][vdjc]", features)]
+        }
+
+        if (ig) {
+            features <- features[!grepl("^Ig[hlk][vdjc]", features)]
+        }
+
+        if (cell_cycle) {
+            features <- features[
+                !(features %in% stringr::str_to_title(unlist(cc.genes)))
+            ]
+        }
+
+        if (mito) {
+            features <- features[!grepl("^Mt-", features)]
+        }
+
+        if (histone) {
+            features <- features[!grepl("^Hist", features)]
+        }
+
+        if (ribosome) {
+            features <- features[!grepl("^Rps|^Rpl", features)]
+        }
+    }
+
+    message("After filtering: ", length(features), " features")
+    return(features)
+}
+
+```
+
+# plot aesthetics
+```{r}
+plot.theme.umap <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5), 
+        axis.text = element_blank(),
+        axis.line = element_blank(),
+        axis.ticks = element_blank(),
+        axis.title = element_blank()) + 
+  theme(plot.title = element_text(hjust = 0.5, face = "plain")) 
+
+plot.theme <- theme_cowplot() + theme(plot.title = element_text(hjust = 0.5, face = "plain"))
+
+plot.theme.box <- theme_bw() + 
+  theme(plot.title = element_text(hjust =  0.5 , size = 14, color = "black"),
+        plot.subtitle = element_text(hjust = 0.5 , size = 10, color = "black"), 
+        axis.text = element_text(color = "black", size = 12),
+        axis.title = element_text(size = 12),
+        axis.ticks = element_line(color = "black", linewidth = 0.7), 
+        strip.background = element_blank(), strip.text = element_text(hjust = 0, size = 11),
+        panel.border = element_rect(colour = "black", linewidth = 0.7), 
+        panel.grid = element_blank()
+        )
+
+clusterpal <- c('Tex 1' = "#E27E73", 'Tex 2' = "#b31e0e", 'Tex-Prog' = "#a94d9a", 
+                'TEMRA' = "#f6d13a", 'Prolif' = "#e6af7c", 'Tex-ISG' = "#a0a1d1")
+
+clone.pal <- c('Tex 1 Bias' = "#E27E73", 'Tex-Prog Bias' = "#a94d9a", 'Divergent' = "#e6af7c")
+
+```
+
+# generate seurat object from exported CD8+ T cells & normalize data
+```{r}
+# read in Seurat object; this has been filtered in scanpy to include ONLY CD8 T cells from the tdLN, Tumor, and PBMC
+so <- read_scanpy_export(
+  export_dir = "~/Resources/utility_TIL_atlas/01_data/08_cd8_filtered_export"
+)
+
+# processing
+so <- NormalizeData(so, assay = "RNA")
+```
+
+# Add module scores for neo-antigen reactivity
+```{r}
+# add neo-antigen reactivity score (https://www.science.org/doi/10.1126/science.abl5447/) ===========================
+
+### read in TIL module scores (Pai et al.)
+modules_df <- read_csv("~/Resources/JoyModuleScores/TilModuleScores_PaiEtAl.csv", col_types = cols())
+
+### Convert columns → named list of gene vectors
+modules_list <- lapply(modules_df, function(x) {
+  x <- unique(na.omit(x))
+  x[x != ""]
+})
+
+### filter only on genes in the seurat object
+modules_list <- lapply(modules_list, function(genes) intersect(genes, rownames(so)))
+
+### Add score & visualize: 
+so <- AddModuleScore(object = so, features = modules_list[4], name = "NeoTcrCD8_Lowery_", assay = DefaultAssay(so))
+
+organ.cols <- c( "tdLN" = met.brewer("Egypt", n = 5)[3], "Tumor" = met.brewer("Egypt", n = 5)[1], "PBMC" = met.brewer("Egypt", n = 5)[2])
+
+FeaturePlot(so, features = "NeoTcrCD8_Lowery_1")
+
+```
+
+
+# filter seurat based on only expanded clones with a high neo-ag reactivity score and make new object
+### perform dim reduction and identify low feature cluster
+```{r}
+# make column for clone identifier
+so@meta.data$clone_id <- paste(so$patient_unique, so$CTnt, sep = "_")
+
+# find expanded clones with high neo-ag score
+### filter on expanded clones make sure to remove NAs as well
+exp.clones <- so@meta.data %>% filter(!is.na(so$CTnt) & !grepl("NA", so$CTnt)) %>% 
+  group_by(clone_id) %>% mutate(clonesize = n()) %>% 
+  filter(clonesize>1)
+
+### find mean neo-antigen reactivity score per clone
+clonal.neo.score <- exp.clones %>% group_by(clone_id) %>% summarise(NeoTcrCD8_Lowery_1 = mean(NeoTcrCD8_Lowery_1), clonesize = first(clonesize))
+median.exh.score <- clonal.neo.score$NeoTcrCD8_Lowery_1 %>% median()
+
+clonal.neo.score %>% ggplot(aes(x = NeoTcrCD8_Lowery_1)) + 
+  stat_bin(aes(y=..count.., ), binwidth = 0.01, fill = "grey70") +
+  geom_vline(xintercept = 0.2, color = "darkred") + 
+  plot.theme + 
+  labs(x = "Neo-Antigen Score", y = "Number of clones", title = "Mean Neo-Antigen Score (Clones >1 Cell)") + 
+  scale_y_continuous(expand = expansion(0,0.2)) +
+  force_panelsizes(rows = unit(2, "in"), cols = unit(3, "in"))
+
+ggsave(file = "NeoAgScoreCutoff.pdf", path = outs)
+
+```
+
+```{r}
+neo.thresh <- 0.2
+genes.use  <- c("PDCD1", "TOX", "LAG3", "TIGIT", "ENTPD1", "CXCR6", "CD69", "ITGAE",
+                "HLA-DMA", "HLA-DRB5", "HLA-DPB1", "HLA-DRB1")
+
+# cells belonging to expanded, non-NA clones (exp.clones is a tibble, so it has no barcodes)
+cells.use <- rownames(so@meta.data)[so$clone_id %in% exp.clones$clone_id]
+clone.f   <- factor(so$clone_id[match(cells.use, colnames(so))])
+
+# mean log-normalized expression per clone
+expr     <- GetAssayData(so, slot = "data")[genes.use, cells.use]
+mean.mat <- as.matrix(expr %*% Matrix::t(Matrix::fac2sparse(clone.f)))
+mean.mat <- sweep(mean.mat, 2, as.numeric(table(clone.f)), "/")
+
+# z-score per gene across clones
+mat <- t(scale(t(mean.mat)))
+mat[is.na(mat)] <- 0
+
+# scores in the same column order as the matrix
+score <- clonal.neo.score$NeoTcrCD8_Lowery_1[match(colnames(mat), clonal.neo.score$clone_id)]
+score
+
+neo.status <- factor(ifelse(score > neo.thresh, "Predicted Neo-Antigen Reactive", "Other"),
+                     levels = c("Predicted Neo-Antigen Reactive", "Other"))
+
+hm.score <- Heatmap(
+  mat,
+  name = "Z-score",
+  col = colorRamp2(seq(-2, 2, length.out = 9), rev(brewer.pal(9, "RdBu"))),
+  top_annotation = HeatmapAnnotation(
+    `Neo-Ag Status` = neo.status,
+    col = list(`Neo-Ag Status` = c("Predicted Neo-Antigen Reactive" = "darkred", "Other" = "grey80")),
+    border = T
+  ),
+  cluster_columns = FALSE,
+  column_order  = order(score),
+  cluster_column_slices = FALSE,
+  cluster_rows = FALSE,
+  show_column_names = FALSE,
+  border = TRUE,
+  height = unit(2,"in"), width = unit(3, "in"),
+  column_title = paste0("n = ", length(colnames(mat)), " CD8+ Clones Ranked by Neo-Ag Score"), 
+  column_title_side = "bottom"
+)
+
+hm.score
+
+```
+
+
+# filter only neo-antigen score high clones 
+```{r}
+# filter Seurat object on putative neo-ag reactive clones
+exh.clones <- filter(clonal.neo.score, NeoTcrCD8_Lowery_1 > 0.2)
+so@meta.data$keep <- "no"
+so@meta.data$keep[so@meta.data$clone_id %in% exh.clones$clone_id] <- "yes"
+DimPlot(so, split.by = "keep")
+so.exh <- subset(so, keep == "yes")
+
+# Seurat processing of so.exh
+so.exh <- NormalizeData(so.exh)
+so.exh <- FindVariableFeatures(so.exh)
+
+features <- remove_genes(VariableFeatures(so.exh), 
+                         species = "human" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T)
+
+so.exh <- FindNeighbors(so.exh, dims = 1:12, reduction = "harmony")
+so.exh <- FindClusters(so.exh,resolution = 0.3)
+so.exh <- RunUMAP(so.exh, dims = 1:12, return.model = T, reduction = "harmony")
+
+# visualize clusters and ID low feature cluster (C4)
+DimPlot(so.exh, reduction = "umap", label = T)
+DimPlot(so.exh, reduction = "umap", label = T, split.by = "tissue_type")
+
+VlnPlot(so.exh, features = c("PDCD1", "SELL", "TCF7", "TOX", "ITGAE", "MKI67", "HAVCR2", "SLAMF6", 'nFeature_RNA'), pt.size = 0) &
+  labs(x = element_blank(), y = element_blank())
+```
+# remove low nFeature cluster from object of NeoAg reactive clones and re-process
+```{r}
+# filter Seurat object to remove C4 (low features)
+so.exh@meta.data$keep <- "yes"
+so.exh@meta.data$keep[so.exh$seurat_clusters == "4"] <- "no"
+DimPlot(so.exh, split.by = "keep")
+so.exh2 <- subset(so.exh, keep == "yes")
+
+# Seurat processing of so.exh2
+so.exh2 <- NormalizeData(so.exh2)
+so.exh2 <- FindVariableFeatures(so.exh2)
+
+features.2 <- remove_genes(VariableFeatures(so.exh2), species = "human" , tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T)
+
+so.exh2 <- FindNeighbors(so.exh2, dims = 1:12, reduction = "harmony")
+so.exh2 <- FindClusters(so.exh2,resolution = 0.2)
+so.exh2 <- RunUMAP(so.exh2, dims = 1:12, return.model = T, reduction = "harmony")
+
+# visualize clusters 
+DimPlot(so.exh2, reduction = "umap", label = T)
+DimPlot(so.exh2, reduction = "umap", label = T, group.by = "seurat_clusters")
+DimPlot(so.exh2, reduction = "umap", label = T, split.by = "tissue_type")
+
+VlnPlot(so.exh2, features = c("PDCD1", "SELL", "TCF7", "TOX", "ITGAE", "MKI67", "HAVCR2", "SLAMF6", 'nFeature_RNA'), pt.size = 0) &
+  labs(x = element_blank(), y = element_blank())
+
+# Dot plot of marker genes from other clustering runs
+ref.genes <- c("IL7R", "XCL1", "LEF1", "SELL",  
+               "CREM", "NR4A2", "CTLA4", "PRDM1" , 
+               "S100A4" , "GZMA" , "GZMK", "LGALS3", 
+               "KLRD1", "GNLY",  
+               "ISG15", "IFIT1", "IFIT3", "TUBB", "DUT", "PCLAF")
+               
+DotPlot(so.exh2, features = ref.genes, assay = "RNA") & rotate_x_text(90)
+
+```
+
+# rename clusters and DEGs
+```{r}
+#find DEGs per cluster
+cluster.markers <- FindAllMarkers(so.exh2, only.pos = TRUE, logfc.threshold = 0.25, assay = "RNA", features = features.2)
+write.csv(cluster.markers, file = file.path(outs, "cluster_deg.csv"))
+
+top.genes <- cluster.markers %>%
+    group_by(cluster) %>%
+    top_n(n = 15, wt = avg_log2FC)
+top.genes
+
+# name clusters 
+so.exh2@meta.data$cell_cluster <- NA
+so.exh2$cell_cluster[so.exh2$seurat_clusters == "0"] <- "Tex 1" ## JUNB
+so.exh2$cell_cluster[so.exh2$seurat_clusters == "1"] <- "Prolif" 
+so.exh2$cell_cluster[so.exh2$seurat_clusters == "2"] <- "Tex 2" ## ZFP36L2 -- associated with prolonged T cell activation
+so.exh2$cell_cluster[so.exh2$seurat_clusters == "3"] <- "Tex-ISG"
+so.exh2$cell_cluster[so.exh2$seurat_clusters == "4"] <- "Tex-Prog"
+so.exh2$cell_cluster[so.exh2$seurat_clusters == "5"] <- "TEMRA" 
+so.exh2$cell_cluster <- factor(so.exh2$cell_cluster, levels = c('Tex 1', 'Tex 2', 'Tex-Prog', 'Tex-ISG','TEMRA', 'Prolif'))
+
+Idents(so.exh2) <- "cell_cluster"
+
+ref.genes <- c("TCF7" , "IL7R", "XCL1", "LEF1", "SELL",
+               "CREM", "NR4A2",  "PRDM1" , "JUNB" , "CRTAM",
+               "ZFP36L2","CTLA4", "GZMK", "LAYN", "BHLHE40", "DUSP4", "IRF4",
+               "KLRD1", "GNLY",  
+               "ISG15", "IFIT1", "IFIT3", "TUBB", "DUT", "PCLAF") %>% 
+  intersect(cluster.markers$gene)
+  
+
+DotPlot(so.exh2, features = ref.genes, assay = "RNA", cluster.idents = T) &
+  scale_color_distiller(palette = "RdBu", direction = -1) & 
+  plot.theme.box &
+  rotate_x_text(90) & 
+  force_panelsizes(rows = unit(2.2, "in"), cols = unit(4.6, "in")) & 
+  labs(x = element_blank(), y = element_blank()) & rotate_x_text(90)
+
+```
+
+# basic categorization plots for figs
+```{r}
+DimPlot(so.exh2, cols = clusterpal, raster = T) & plot.theme.umap & force_panelsizes(rows = unit(2.8, "in"), cols = unit(2.8, "in"))
+ggsave(path = outs, filename = "UMAP.pdf")
+
+
+# set aesthetics
+cancer_order <- so.exh2@meta.data %>%
+  count(cancer_type) %>%
+  arrange(n) %>%
+  pull(cancer_type)
+
+cancer_cols <- setNames(met.brewer("Cross", n = length(cancer_order)), cancer_order)
+cancer_cols %>% c 
+
+# count cells per tumor type
+p1 <- so.exh2@meta.data %>% count(cancer_type,tissue_type) %>% 
+  group_by(cancer_type)  %>% mutate(n_tot = sum(n)) %>%
+  ggplot(aes(x = n/1000, y = fct_reorder(cancer_type, n_tot), fill = cancer_type)) + 
+  geom_col(show.legend = F) + 
+  plot.theme + 
+  labs(x = "Total Cells (x1000)", y = "Tumor Type") + 
+  scale_fill_manual(values = cancer_cols) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.2, "in")) + 
+  scale_x_continuous(expand = expansion(mult = c(0, 0.1)))
+  
+# number of patients per tumor type & set colors
+
+p2 <- so.exh2@meta.data %>%
+  distinct(cancer_type, patient_unique) %>%
+  count(cancer_type, name = "n_patients") %>%
+  ggplot(aes(x = n_patients, y = factor(cancer_type, levels = cancer_order))) +
+  geom_col(aes(fill = cancer_type), show.legend = F) +
+  plot.theme +
+  labs(x = "Patients", y = NULL) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.2, "in")) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.1))) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+  scale_fill_manual(values = cancer_cols)
+
+
+# number of cells per patient
+cells_per_pt <- so@meta.data %>%
+  count(cancer_type, patient_unique, name = "n_cells")
+
+p3 <- cells_per_pt %>%
+  group_by(cancer_type) %>%
+  summarise(mean = mean(n_cells),
+            sem  = sd(n_cells) / sqrt(n()),
+            .groups = "drop") %>%
+  ggplot(aes(x = mean/1000, y = factor(cancer_type, levels = cancer_order))) +
+  geom_col(aes(fill = cancer_type), show.legend = F) +
+  geom_errorbar(aes(xmin = (mean - sem)/1000, xmax = (mean + sem)/1000),
+                width = 0.3, linewidth = 0.3) +
+  plot.theme +
+  labs(x = "Cells per Patient (x1000)", y = NULL) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.2, "in")) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.2))) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank()) +
+  scale_fill_manual(values = cancer_cols)
+
+plot_grid(p1, p2, p3, ncol = 3)
+
+so.exh2@meta.data %>% count(patient_unique, cancer_type,tissue_type) %>% 
+  pivot_wider(names_from = tissue_type, values_from = n, values_fill = 0) %>%
+  write.csv(file = file.path(outs, 'patient_charateristics.csv')) 
+```
+
+# map proliferating cells onto other cell clusters 
+```{r}
+DefaultAssay(so.exh2) <- "RNA"
+
+# ── 1. Split reference vs query ───────────────────────────────────────────────
+ref <- subset(so.exh2, cell_cluster != "Prolif")
+qry <- subset(so.exh2, cell_cluster == "Prolif")
+
+# ── 2. Re-process reference ───────────────────────────────────────────────────
+ref <- NormalizeData(ref)
+ref <- FindVariableFeatures(ref, nfeatures = 2000)
+ref <- ScaleData(ref, features = remove_genes(VariableFeatures(ref), species = "human", tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T))
+ref <- RunPCA(ref, npcs = 30)
+
+# ── 3. Re-process query (cell-cycle genes removed from variable features, same as reference) ──
+qry <- NormalizeData(qry)
+qry <- FindVariableFeatures(qry, nfeatures = 2000)
+qry <- ScaleData(qry, features = remove_genes(VariableFeatures(qry), species = "human", tcr=T, ig=F, cell_cycle=T, mito=T, histone=T, ribosome=T))
+qry <- RunPCA(qry, npcs = 30)
+
+# ── 4. Label transfer ─────────────────────────────────────────────────────────
+anchors <- FindTransferAnchors(
+  reference           = ref,
+  query               = qry,
+  dims                = 1:30,
+  reference.reduction = "pca"
+)
+
+predictions <- TransferData(
+  anchorset = anchors,
+  refdata   = ref$cell_cluster,
+  dims      = 1:30
+)
+
+# ── 5. Store predicted labels ─────────────────────────────────────────────────
+qry <- AddMetaData(qry, metadata = predictions)
+
+# ── 6. Add predicted labels back to the full Seurat object ───────────────────
+so.exh2$cell_cluster_prolif_projected <- so.exh2$cell_cluster   # initialise with existing labels
+so.exh2$cell_cluster_prolif_projected[colnames(qry)] <- qry$predicted.id
+
+so.exh2$prolif_prediction_score <- NA_real_                      # confidence of the winning call
+so.exh2$prolif_prediction_score[colnames(qry)] <- qry$prediction.score.max
+
+# ── 7. Visualize results ───────────────────────────────────────────────────────────
+qry@meta.data %>% dplyr::count(predicted.id, sort = TRUE) %>% dplyr::mutate(pct = round(100 * n / sum(n), 1))
+
+hist(qry$prediction.score.max, breaks = 20, main = "Prolif projection confidence", xlab = "max prediction score")
+
+p1 <- DimPlot(so.exh2, group.by = "cell_cluster", cols = clusterpal, shuffle = T) + ggtitle("Original")
+p2 <- DimPlot(so.exh2, group.by = "cell_cluster_prolif_projected", cols = clusterpal, shuffle = T) + ggtitle("Prolif projected")
+plot_grid(p1 & plot.theme.umap, p2 & plot.theme.umap)
+
+# sanity check: projected Prolif cells should still carry proliferation genes
+VlnPlot(qry, features = c("MKI67", "TOP2A"), group.by = "predicted.id", pt.size = 0)
+```
+
+# clone behaviors
+```{r}
+clone.df <- so.exh2@meta.data %>% ungroup %>% 
+  dplyr::count(cell_cluster_prolif_projected, clone_id) %>%
+  group_by(clone_id) %>% 
+  mutate(size = sum(n), n = n/sum(n)) %>%
+  pivot_wider(names_from = cell_cluster_prolif_projected, values_from = n) %>%
+  ungroup() %>% as.data.frame() %>%
+  mutate(across(everything(), ~replace_na(.x, 0))) %>% filter(`Tex-Prog`>0, size > 1)
+
+
+clone.df
+
+# cluster clones based on clone proportions
+set.seed(22)
+clusters <- kmeans(clone.df %>% select(-c(clone_id, size)), centers = 3, nstart = 25)
+clone.df$Clone_Behavior <- clusters$cluster
+
+# rename clusters
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "2"] <- "Tex-Prog Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "3"] <- "Tex 1 Bias"
+clone.df$Clone_Behavior[clone.df$Clone_Behavior == "1"] <- "Divergent"
+
+# freq = clone's cells / ALL cells from that patient in the object
+clone.freq <- so.exh2@meta.data %>%
+  add_count(patient_unique, name = "patient_cells") %>%
+  distinct(clone_id, patient_cells)
+
+clone.df <- clone.df %>%
+  left_join(clone.freq, by = "clone_id") %>%
+  mutate(freq = size / patient_cells) %>%
+  select(-patient_cells)
+
+# annotations
+col.annot <- columnAnnotation(` ` = clone.df %>% select(-c(clone_id, size, freq, Clone_Behavior)) %>% colnames(),
+                              col = list(` ` = clusterpal), show_legend = F)
+
+row.annot <- rowAnnotation(`L2 CS` = anno_barplot(log2(clone.df$freq),gp = gpar(fill = "black", col = NA), baseline = "min"))
+
+# heatmap: only the cluster-proportion columns
+clone.hm <- clone.df %>% select(-c(clone_id, Clone_Behavior, size, freq)) %>%
+  Heatmap(name = "Fraction of Clone",
+          show_column_names = T, border = T, col = brewer.pal(9, "Purples"),
+          row_split = clone.df$Clone_Behavior,
+          show_row_dend = F, show_column_dend = T,
+          row_title_rot = 0,
+          width = unit(6, "cm"), height = unit(6, "cm"), column_dend_height = unit(0.2, "cm"),
+          top_annotation = col.annot,
+          right_annotation = row.annot,
+          column_title = paste0("n = ", nrow(clone.df), " Tex-Prog Containing Clones"))
+
+draw(clone.hm)
+
+# plot as a box plot ===============
+
+# Dunn's test (unadjusted p-values), keep only the two comparisons vs Tex-Prog Bias, then Bonferroni across just those 2 comparisons
+library(rstatix)
+dunn <- clone.df %>%
+  dunn_test(`Tex-Prog` ~ Clone_Behavior, p.adjust.method = "none") %>%
+  filter(group1 == "Tex-Prog Bias" | group2 == "Tex-Prog Bias") %>%
+  mutate(p.adj = p.adjust(p, method = "bonferroni"),
+         label = paste0(formatC(p.adj, format = "e", digits = 2)),  # 3 sig. digits, scientific
+         y.position = c(105, 118))
+
+dunn
+
+clone.df %>%
+  ggplot(aes(x = fct_reorder(Clone_Behavior, `Tex-Prog`), y = 100*`Tex-Prog`)) +
+  geom_boxplot(outlier.colour = NA) +
+  geom_jitter(width = 0.2, aes(color = Clone_Behavior), show.legend = F) +
+  stat_pvalue_manual(dunn, label = "label", y.position = "y.position",
+                     tip.length = 0.0, bracket.size = 0.4, size = 4) +
+  scale_color_manual(values = clone.pal) +
+  scale_y_continuous(breaks = seq(0, 100, 25)) +
+  plot.theme +
+  rotate_x_text(45) +
+  labs(x = element_blank(), y = "Tex-Prog (% of Clone)") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.3, "in"))
+
+```
+
+# hypergeometric test
+```{r}
+# background = all cells in expanded clones (same cell set as clone.df)
+bg <- so.exh2@meta.data %>% filter(clone_id %in% clone.df$clone_id)
+N  <- nrow(bg)
+bg.counts <- table(bg$cell_cluster_prolif_projected)   # K for each cluster
+
+# each clone's dominant cluster (ties broken by first max)
+skew.df <- bg %>%
+  dplyr::count(clone_id, cell_cluster_prolif_projected, name = "k") %>%
+  group_by(clone_id) %>%
+  mutate(n = sum(k)) %>%                       # clone size
+  slice_max(k, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  dplyr::rename(dominant_cluster = cell_cluster_prolif_projected) %>%
+  mutate(
+    K = as.integer(bg.counts[as.character(dominant_cluster)]),
+    # P(X >= k): clone has k+ cells in its dominant cluster
+    p_hyper = phyper(k - 1, K, N - K, n, lower.tail = FALSE),
+    p_adj = p.adjust(p_hyper, method = "BH"),   # BH across all clones, post hoc
+    fate_restricted = p_adj < 0.05
+  ) %>%
+  left_join(clone.df %>% select(clone_id, Clone_Behavior), by = "clone_id")
+
+# fate-restricted clones per behavior
+restricted.summary <- skew.df %>%
+  group_by(Clone_Behavior) %>%
+  summarise(n_clones = n(),
+            n_restricted = sum(fate_restricted),
+            pct_restricted = round(100 * n_restricted / n_clones, 1),
+            .groups = "drop")
+restricted.summary
+
+# overall
+table(skew.df$fate_restricted)
+
+# plot
+restricted.summary <- skew.df %>%
+  group_by(Clone_Behavior) %>%
+  summarise(n_clones = n(),
+            n_restricted = sum(fate_restricted),
+            pct_restricted = 100 * n_restricted / n_clones,
+            .groups = "drop") %>%
+  mutate(Clone_Behavior = factor(Clone_Behavior,
+                                 levels = Clone_Behavior[order(-pct_restricted)]))
+
+ggplot(restricted.summary, aes(x = Clone_Behavior, y = pct_restricted, fill = Clone_Behavior)) +
+  geom_col(width = 0.9) +
+  geom_text(aes(label = paste0(n_restricted, "/", n_clones)),
+            angle = 90, hjust = -0.2, vjust = 0.5, size = 4.5) +
+  scale_fill_manual(values = clone.pal) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(x = NULL, y = "% of Clones Fate-Restricted") +
+  plot.theme +
+  theme(legend.position = "none") + rotate_x_text(90) +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.3, "in"))
+
+```
+
+# quantify patients with Tex-Prog biased clones
+```{r}
+# clone -> patient map straight from the metadata (no regex) =====================
+clone.patient.map <- so.exh2@meta.data %>% distinct(clone_id, patient_unique)
+
+# one row per patient =====================
+patient.meta <- so.exh2@meta.data %>%
+  group_by(patient_unique, cancer_type) %>%
+  summarise(PatientCellCount  = n(),
+            PatientCloneCount = n_distinct(clone_id),
+            n_tpex_cells      = sum(cell_cluster_prolif_projected == "Tex-Prog", na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(pct_tpex_cells = 100 * n_tpex_cells / PatientCellCount)
+
+# add Tex-Prog biased clone presence (all patients kept) =====================
+patient.tpex <- patient.meta %>%
+  left_join(
+    clone.df %>%
+      inner_join(clone.patient.map, by = "clone_id") %>%
+      group_by(patient_unique) %>%
+      summarise(n_tpex_clones = sum(Clone_Behavior == "Tex-Prog Bias", na.rm = TRUE),
+                .groups = "drop"),
+    by = "patient_unique"
+  ) %>%
+  mutate(n_tpex_clones       = replace_na(n_tpex_clones, 0),
+         Tpex_Biased_present = factor(ifelse(n_tpex_clones > 0, "yes", "no"), levels = c("yes", "no")),
+         Passes_filter       = n_tpex_cells > 0 & PatientCellCount > 50)   # patient has any Tex-Prog cells
+
+# colors =====================
+tpex_cols   <- c("yes" = "#a94d9a", "no" = "grey70")
+
+# 1) cells vs clones per patient, by cancer type =====================
+
+p.counts <- patient.tpex %>%
+  filter(Passes_filter) %>%
+  ggplot(aes(x = PatientCellCount, y = PatientCloneCount, color = cancer_type)) +
+  geom_point(size = 2) +
+  scale_color_manual(values = cancer_cols) +
+  scale_x_log10() + scale_y_log10() +
+  plot.theme.box +
+  labs(x = "Cells / Patient", y = "Clones / Patient") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(2.5, "in"))
+
+# 2) same, colored by Tex-Prog biased clone presence (yes on top) =====================
+p.counts.tpex <- patient.tpex %>%
+  filter(Passes_filter) %>%
+  arrange(desc(Tpex_Biased_present)) %>%
+  ggplot(aes(x = PatientCellCount, y = PatientCloneCount, color = Tpex_Biased_present)) +
+  geom_point(size = 2) +
+  scale_color_manual(values = tpex_cols) +
+  scale_x_log10() + scale_y_log10() +
+  plot.theme.box +
+  labs(x = "Cells / Patient", y = "Clones / Patient") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(2.5, "in"))
+
+p.counts + p.counts.tpex
+
+# 3) patients per cancer type (with any Tex-Prog cells), split by Tex-Prog biased clone presence =====================
+p.bar <- patient.tpex %>%
+  filter(Passes_filter) %>%
+  count(cancer_type, Tpex_Biased_present) %>%
+  ggplot(aes(x = fct_reorder(cancer_type, n, .fun = sum, .desc = TRUE),
+             y = n, fill = Tpex_Biased_present)) +
+  geom_col() +
+  scale_fill_manual(values = tpex_cols) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  plot.theme + rotate_x_text(45) +
+  labs(x = "Cancer Type", y = "Patients") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(3, "in"))
+
+p.bar
+
+patient.tpex
+patient.tpex %>% filter(Passes_filter)
+
+# 4) # Tex-Prog biased clones per patient, grouped by tumor type =====================
+tpex.pos <- patient.tpex %>%
+  filter(Passes_filter, n_tpex_clones > 0)
+
+patient.order <- tpex.pos %>%
+  arrange(cancer_type, desc(n_tpex_clones)) %>%
+  pull(patient_unique)
+
+p.tpex.clone.per.pt <- tpex.pos %>%
+  ggplot(aes(y = fct_reorder(patient_unique, n_tpex_clones),
+             x = n_tpex_clones, fill = cancer_type)) +
+  geom_col() +
+  scale_fill_manual(values = cancer_cols, name = element_blank()) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.1))) +
+  plot.theme + 
+  theme(axis.text.y  = element_blank(),
+        axis.ticks.y = element_blank()) +
+  labs(y = "Patient", x = "# Tex-Prog Biased Clones") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.2, "in"))
+
+p.tpex.clone.per.pt
+
+
+# 5) % of each patient's cells in the Tex-Prog cluster (ALL patients) =====================
+patient.order.pct <- patient.tpex %>%
+  arrange(desc(pct_tpex_cells)) %>%
+  pull(patient_unique)
+
+p.pct.tpex <- patient.tpex %>%
+  ggplot(aes(y = factor(patient_unique, levels = rev(patient.order.pct)),
+             x = pct_tpex_cells, fill = cancer_type)) +
+  geom_col(orientation = "y") +
+  scale_fill_manual(values = cancer_cols, name = "Cancer Type") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.01))) +
+  plot.theme +
+  theme(axis.text.y  = element_blank(),
+        axis.ticks.y = element_blank()) +
+  labs(x = "Tex-Prog (%)", y = "Patients") +
+  force_panelsizes(rows = unit(2.5, "in"), cols = unit(1.2, "in"))
+
+p.pct.tpex
+ggsave(path = outs, filename = "TpexCellsPerPati-coloredbytum.pdf")
+
+
+
+patient.tpex %>% filter(pct_tpex_cells > 0)
+
+
+```
+
+# representative clones 
+```{r}
+# dataframe to plot from
+umap.df <- cbind(as.data.frame(Embeddings(so.exh2, "umap")[, 1:2]) %>% setNames(c("umap_1", "umap_2")),
+                 so.exh2@meta.data)
+
+
+# first clone in each vector = Tex-Prog Bias (top), second = Other (bottom)
+clone.list <- list(
+  c("Tex-Prog Bias" = "O_16_TGTGCTCTGAGTGAGGGAGGGAATGGAGGAAGCCAAGGAAATCTCATCTTT_TGTGCCAGCCGACTAGCGGGAACGTACTACGAGCAGTACTTC",
+    "Other"         = "O_16_TGTGCTTATGCAGGAACCTACAAATACATCTTT_TGTGCTAGTGGTTTGCCCGTCCGGGGGCTTGTGGATACGCAGTATTTT"),
+  c("Tex-Prog Bias" = "M_11_TGTGCTCTTATTCAGGGAGCCCAGAAGCTGGTATTT_TGCAGTGCTAACCGGGACACCTCATTTACAGATACGCAGTATTTT",
+    "Other"         = "M_11_TGTGTCTATTCTGGGGGTTACCAGAAAGTTACCTTT_TGTGCCAGCAGTTTCGGTGAAAAACTGTTTTTT"),
+  c("Tex-Prog Bias" = "B_3_TGTGCTGTGCAGGCCGATTCTAACGACTACAAGCTCAGCTTT_TGCGCCAGCAGCTTGGAGGGGACCGGTGAGACCCAGTACTTC",
+    "Other"         = "B_3_TGTGCTGTGACCTGGGGGGGAGGAAAGCTTATCTTC_TGCGCCAGCAGCCAAGATGGTCAAGAGACCCAGTACTTC")
+)
+
+plot_clone <- function(clone, title) {
+  subset <- umap.df %>% subset(clone_id == clone)
+  ggplot(umap.df, aes(x = umap_1, y = umap_2)) +
+    geom_point(color = "grey80", size = 2) +
+    geom_point(data = subset, size = 2, aes(color = cell_cluster)) +
+    scale_color_manual(values = clusterpal) +
+    plot.theme.umap + NoLegend() +
+    ggtitle(title) +
+    force_panelsizes(rows = unit(2, "in"), cols = unit(2, "in"))
+}
+
+patient_column <- function(clones) {
+  # patient ID = first two underscore-separated pieces of the clone ID (e.g. "O_16" -> "O-16")
+  pt <- gsub("_", "-", sub("^([^_]+_[^_]+)_.*", "\\1", clones[[1]]))
+
+  plots <- lapply(names(clones), function(nm) plot_clone(clones[[nm]], nm))
+
+  header <- ggdraw() + draw_label(paste("Patient", pt), size = 16)
+
+  plot_grid(header,
+            plot_grid(plotlist = plots, ncol = 1),   # top = Tex-Prog Bias
+            ncol = 1, rel_heights = c(0.06, 1))
+}
+
+plots.all <- plot_grid(plotlist = lapply(clone.list, patient_column), ncol = length(clone.list))
+plots.all
+
+```
+

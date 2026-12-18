@@ -1,0 +1,78 @@
+```{r setup, include=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ComplexHeatmap)
+library(RColorBrewer)
+library(purrr)
+library(cowplot)
+
+knitr::opts_knit$set(root.dir = "~/01_experiments/PY101/")
+
+```
+
+## Filter reads
+```{r}
+# load in files
+setwd("~/01_experiments/PY101/00_data")
+reads <- list.files(pattern = "\\.csv$") %>% # create a list of files
+  set_names() %>%
+  map_dfr(read.csv, .id = "file") # using purrr, read each csv into the same df and add an id column that is the filename
+
+outputs <- "~/01_experiments/PY101/01_outputs/01_read_filtering" # set outputs folder
+
+# filter reads by Hamming distance and count number of reads/sgRNA.UMI
+reads.filt <- reads %>%
+  filter(HammingDist > -1 & HammingDist < 2)
+
+reads.filt$sgRNA.UMI <- paste(reads.filt$sgRNA, reads.filt$UMI, sep = ".")
+
+read.counts <- reads.filt %>%
+  group_by(file, sgRNA.UMI) %>%
+  summarise(read.count = length(R1.full)) %>%
+  full_join(reads.filt, by = c("sgRNA.UMI", "file"))
+
+df <- read.counts %>%
+  group_by(file) %>%
+  distinct(sgRNA.UMI, .keep_all = TRUE)
+
+df$sample <- sub("_reads_detailed\\.csv$", "", df$file)
+
+p1 <- df %>%
+  ggplot(aes(x = read.count)) +
+  geom_histogram(bins = 100) +
+  scale_x_continuous(trans = "log10") +
+  coord_cartesian(ylim = c(0, 150)) +
+  geom_vline(aes(xintercept = 120), color = "blue4") +
+  facet_wrap(~sample) +
+  ggtitle("sgRNA.UMI read counts") +
+  xlab("Read Count") +
+  ylab("Number of sgRNA.UMI") +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+p1
+ggsave(p1, filename = paste(outputs, "read_counts_filtering_histo.png", sep = "/"), width = 8, height = 6, units = "in")
+
+# filter read counts and save
+df_filtered <- df %>%
+  filter(read.count > 120)
+
+df_reads_per_gene <- df_filtered %>%
+  group_by(Gene) %>%
+  summarise(total_reads = sum(read.count), .groups = "drop")
+
+df_reads_per_gene
+
+df_freq <- df_filtered %>%
+  group_by(Gene) %>%
+  summarise(total_reads = sum(read.count), .groups = "drop") %>%
+  mutate(freq = total_reads / sum(total_reads))
+
+df_freq
+
+df_filtered <- df_filtered %>%
+  filter(Gene %in% c("Bhlhe40"))
+
+write.csv(df_filtered, file = paste(outputs, "read_count_filtered_sgRNA_UMI.csv", sep = "/"), row.names = FALSE)
+
+```
