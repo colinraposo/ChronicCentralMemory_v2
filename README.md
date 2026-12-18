@@ -25,10 +25,6 @@ Chronic antigen exposure drives T cell exhaustion, resulting in permanent impair
 | scRNA/TCR-seq, SIINFEKL+ T cells from B16-OVA | [GSE361199](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE361199) |
 | scATAC-seq of GP33+ cells | [GSE361203](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE361203) |
 
-### Processed data (Zenodo)
-
-Seurat objects, the ArchR project, bulk TCR-seq and clonal barcode count tables, and the TCR avidity screen are available at [10.5281/zenodo.25396170](https://doi.org/10.5281/zenodo.25396170).
-
 ### Publicly available data used in this study
 
 The following published datasets were reanalyzed and are not redistributed here:
